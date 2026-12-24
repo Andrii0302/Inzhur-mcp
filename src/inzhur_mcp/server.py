@@ -1,0 +1,179 @@
+"""FastMCP server definition and read-only Inzhur tools."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any, Literal
+
+from fastmcp import FastMCP
+
+from .client import InzhurClient, InzhurClientError
+from .formatting import (
+    clean_text,
+    normalize_aggregated_incomes,
+    normalize_asset_details,
+    normalize_asset_summary,
+    normalize_broker_account,
+    normalize_profile_status,
+    normalize_transactions,
+    normalize_user_assets,
+)
+
+SERVER_INSTRUCTIONS = (
+    "Read-only MCP server for Inzhur (inzhur.reit). "
+    "All monetary values (UAH and USD) returned by these tools are normalized "
+    "to major currency units (e.g., 156442.11 UAH, not kopiykas/cents)."
+)
+
+
+def create_server(
+    client_factory: Callable[[], InzhurClient] | None = None,
+) -> FastMCP:
+    """Create and configure the Inzhur read-only FastMCP server."""
+    get_client = client_factory or InzhurClient
+    mcp = FastMCP("inzhur-readonly", instructions=SERVER_INSTRUCTIONS)
+
+    @mcp.tool()
+    async def get_profile_status() -> dict[str, Any]:
+        """Return non-sensitive account status and onboarding flags from /cms/api/users/me."""
+        client = get_client()
+        data = await client.get_me()
+        return normalize_profile_status(data)
+
+    @mcp.tool()
+    async def get_broker_account() -> dict[str, Any]:
+        """Return broker account balances and breakdown in major UAH and USD units."""
+        client = get_client()
+        data = await client.get_broker_account()
+        return normalize_broker_account(data)
+
+    @mcp.tool()
+    async def get_user_assets(enrich_from_catalog: bool = True) -> dict[str, Any]:
+        """Return the user's owned funds and bonds with normalized UAH/USD amounts.
+
+        When enrich_from_catalog is True, attaches title, slug, ISIN, and maturityDate
+        from the public asset catalog when available.
+        """
+        client = get_client()
+        data = await client.get_user_assets()
+
+        catalog_by_id: dict[int, dict[str, Any]] | None = None
+        if enrich_from_catalog:
+            try:
+                catalog = await client.get_catalog_assets()
+                catalog_by_id = {
+                    item["id"]: item
+                    for item in catalog
+                    if isinstance(item, dict) and isinstance(item.get("id"), int)
+                }
+            except InzhurClientError:
+                catalog_by_id = None
+
+        return normalize_user_assets(data, catalog_by_id=catalog_by_id)
+
+    @mcp.tool()
+    async def get_transactions(
+        page_size: int = 20,
+        page: int | None = None,
+    ) -> dict[str, Any]:
+        """Return recent user transactions (purchases, deposits, distributions) in major UAH/USD units."""
+        if page_size < 1 or page_size > 100:
+            raise ValueError("page_size must be between 1 and 100.")
+        if page is not None and page < 1:
+            raise ValueError("page must be >= 1 when provided.")
+
+        client = get_client()
+        raw_items = await client.get_transactions(page_size=page_size, page=page)
+        transactions = normalize_transactions(raw_items)
+        result: dict[str, Any] = {
+            "count": len(transactions),
+            "pageSize": page_size,
+            "transactions": transactions,
+        }
+        if page is not None:
+            result["page"] = page
+        return result
+
+    @mcp.tool()
+    async def get_aggregated_incomes() -> dict[str, Any]:
+        """Return aggregated user income totals (lastMonth, lastQuarter, lastYear, allTime) in UAH and USD."""
+        client = get_client()
+        data = await client.get_aggregated_incomes()
+        return normalize_aggregated_incomes(data)
+
+    @mcp.tool()
+    async def list_assets(
+        asset_type: Literal["all", "fund", "bond"] = "all",
+        active_only: bool = True,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """List available Inzhur funds and government bonds (OVDP) from the public dashboard catalog."""
+        client = get_client()
+        catalog = await client.get_catalog_assets()
+        needle = query.strip().lower() if query else None
+
+        filtered: list[dict[str, Any]] = []
+        for item in catalog:
+            if asset_type != "all" and item.get("type") != asset_type:
+                continue
+            if active_only and item.get("status") != "active":
+                continue
+            if needle:
+                details = item.get("assetDetails") or {}
+                haystack = " ".join(
+                    part
+                    for part in (
+                        clean_text(item.get("title")),
+                        item.get("slug"),
+                        item.get("tag"),
+                        details.get("isin"),
+                    )
+                    if part
+                ).lower()
+                if needle not in haystack:
+                    continue
+            filtered.append(normalize_asset_summary(item))
+
+        return {"count": len(filtered), "assets": filtered}
+
+    @mcp.tool()
+    async def get_asset_details(
+        asset_id: int | None = None,
+        isin: str | None = None,
+        slug: str | None = None,
+        include_hints: bool = False,
+    ) -> dict[str, Any]:
+        """Return detailed normalized info for specific asset(s) by asset_id, isin, or slug."""
+        if asset_id is None and not isin and not slug:
+            raise ValueError("Provide at least one of: asset_id, isin, or slug.")
+
+        client = get_client()
+        catalog = await client.get_catalog_assets()
+        norm_isin = isin.strip().upper() if isin else None
+        norm_slug = slug.strip().lower() if slug else None
+
+        matches: list[dict[str, Any]] = []
+        for item in catalog:
+            if asset_id is not None and item.get("id") != asset_id:
+                continue
+            details = item.get("assetDetails") or {}
+            if norm_isin is not None and str(details.get("isin") or "").upper() != norm_isin:
+                continue
+            if norm_slug is not None and str(item.get("slug") or "").lower() != norm_slug:
+                continue
+            matches.append(normalize_asset_details(item, include_hints=include_hints))
+
+        if not matches:
+            raise ValueError("No matching asset found in the Inzhur catalog.")
+
+        return {"count": len(matches), "assets": matches}
+
+    return mcp
+
+
+mcp = create_server()
+
+
+def main() -> None:
+    """Run the Inzhur MCP server over stdio."""
+    mcp.run(show_banner=False)
