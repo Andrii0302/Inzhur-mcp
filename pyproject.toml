@@ -1,7 +1,7 @@
 [project]
 name = "inzhur-mcp"
 version = "0.1.0"
-description = "Add your description here"
+description = "Read-only MCP server for Inzhur (inzhur.reit): portfolio analytics, payouts forecast, OVDP catalog discovery"
 readme = "README.md"
 authors = [
     { name = "Andrii Diduk", email = "hfdkwgdbr@gmail.com" }
@@ -10,6 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "fastmcp>=4.2.11",
     "httpx>=0.29.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [project.scripts]

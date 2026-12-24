@@ -1134,5 +1134,54 @@ class PromptsAndResourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("totals", snapshot)
 
 
+class RobustnessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_payout_range_cap_and_bad_dates(self) -> None:
+        from inzhur_mcp.analytics import build_upcoming_payouts, parse_kyiv_date
+
+        self.assertIsNone(parse_kyiv_date("not-a-date"))
+        with self.assertRaises(ValueError):
+            build_upcoming_payouts({"assets": []}, [], from_date="2026-01-01", to_date="9999-01-01")
+
+    async def test_unexpected_response_shapes_raise(self) -> None:
+        def web(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"error": "boom"})
+
+        client = InzhurClient(
+            InzhurSettings(token="t"), web_transport=httpx.MockTransport(web)
+        )
+        with self.assertRaises(InzhurClientError):
+            await client.get_catalog_assets()
+
+    async def test_has_next_page_when_window_exhausted(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+        # Mock returns 2 rows regardless of pageSize=2 -> window exhausted, older may exist
+        res = (await server.call_tool("get_transactions", {"page_size": 2})).structured_content
+        self.assertTrue(res["hasNextPage"])
+        res = (await server.call_tool("get_transactions", {"page_size": 50})).structured_content
+        self.assertFalse(res["hasNextPage"])
+
+    def test_adopts_newer_tokens_from_env_file(self) -> None:
+        now = int(time.time())
+        old = _make_jwt({"exp": now + 100})
+        new = _make_jwt({"exp": now + 3600})
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text(f"INZHUR_TOKEN={new}\nINZHUR_REFRESH_TOKEN=rotated\n", encoding="utf-8")
+            client = InzhurClient(
+                InzhurSettings(token=old, refresh_token="stale", env_file=env)
+            )
+            self.assertEqual(client._access_token, new)
+            self.assertEqual(client._refresh_token, "rotated")
+
+            # An older .env token must not override a fresher configured one
+            env.write_text(f"INZHUR_TOKEN={old}\nINZHUR_REFRESH_TOKEN=x\n", encoding="utf-8")
+            client = InzhurClient(
+                InzhurSettings(token=new, refresh_token="mine", env_file=env)
+            )
+            self.assertEqual(client._access_token, new)
+            self.assertEqual(client._refresh_token, "mine")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from typing import Any, Literal
 from fastmcp import FastMCP
 
 from .analytics import (
+    index_catalog,
     build_portfolio_forecast,
     build_portfolio_summary,
     build_upcoming_payouts,
@@ -41,7 +42,9 @@ from .formatting import (
 SERVER_INSTRUCTIONS = (
     "Read-only MCP server for Inzhur (inzhur.reit). "
     "All monetary values (UAH and USD) returned by these tools are normalized "
-    "to major currency units (e.g., 156442.11 UAH, not kopiykas/cents)."
+    "to major currency units (e.g., 156442.11 UAH, not kopiykas/cents). "
+    "Prefer the aggregate tools (get_portfolio_summary, get_upcoming_payouts, forecast_portfolio, "
+    "simulate_investment) over combining raw tools manually. Nothing here can place orders."
 )
 
 
@@ -117,11 +120,7 @@ def create_server(
         if enrich_from_catalog:
             try:
                 catalog = await client.get_catalog_assets()
-                catalog_by_id = {
-                    item["id"]: item
-                    for item in catalog
-                    if isinstance(item, dict) and isinstance(item.get("id"), int)
-                }
+                catalog_by_id = index_catalog(catalog)
             except InzhurClientError:
                 catalog_by_id = None
 
@@ -182,18 +181,19 @@ def create_server(
         start = (page - 1) * page_size
         page_items = matches[start : start + page_size]
         requested = 100 if capped_by_api else fetch_size
+        may_have_older = len(raw_items) >= requested
         return {
             "count": len(page_items),
             "totalMatches": len(matches),
             "page": page,
             "pageSize": page_size,
-            "hasNextPage": start + page_size < len(matches),
+            "hasNextPage": start + page_size < len(matches) or may_have_older,
             "transactions": page_items,
             "summary": summarize_transactions(matches),
             "scan": {
                 "scanned": len(scanned),
                 "requested": requested,
-                "mayHaveOlder": len(raw_items) >= requested,
+                "mayHaveOlder": may_have_older,
             },
         }
 
@@ -212,11 +212,7 @@ def create_server(
             client.get_catalog_assets(),
             client.get_aggregated_incomes(),
         )
-        catalog_by_id = {
-            item["id"]: item
-            for item in catalog
-            if isinstance(item, dict) and isinstance(item.get("id"), int)
-        }
+        catalog_by_id = index_catalog(catalog)
         return build_portfolio_summary(
             normalize_broker_account(raw_broker),
             normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
@@ -300,11 +296,7 @@ def create_server(
             client.get_catalog_assets(),
             client.get_transactions(page_size=100),
         )
-        catalog_by_id = {
-            item["id"]: item
-            for item in catalog
-            if isinstance(item, dict) and isinstance(item.get("id"), int)
-        }
+        catalog_by_id = index_catalog(catalog)
         return build_upcoming_payouts(
             normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
             catalog,
@@ -326,11 +318,7 @@ def create_server(
             client.get_catalog_assets(),
             client.get_transactions(page_size=100),
         )
-        catalog_by_id = {
-            item["id"]: item
-            for item in catalog
-            if isinstance(item, dict) and isinstance(item.get("id"), int)
-        }
+        catalog_by_id = index_catalog(catalog)
         return build_portfolio_forecast(
             normalize_broker_account(raw_broker),
             normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
