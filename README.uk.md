@@ -42,6 +42,7 @@ INZHUR_REFRESH_TOKEN=...
 - `INZHUR_WEB_BASE_URL` (за замовчуванням: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (за замовчуванням: `15.0`)
 - `INZHUR_TOKEN_LEEWAY_SECONDS` (за замовчуванням: `60` — завчасне оновлення за стільки секунд до `exp`)
+- `INZHUR_CATALOG_CACHE_TTL_SECONDS` (за замовчуванням: `120` — як довго публічний каталог активів кешується та спільно використовується інструментами; `0` вимикає кеш)
 - `INZHUR_PERSIST_TOKENS` (за замовчуванням: `true`, якщо існує `.env` — зберігати оновлені токени у `.env`)
 - `INZHUR_ENV_FILE` (опційний явний шлях до `.env`)
 

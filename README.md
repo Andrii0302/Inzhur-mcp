@@ -42,6 +42,7 @@ Optional environment variables:
 - `INZHUR_WEB_BASE_URL` (default: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (default: `15.0`)
 - `INZHUR_TOKEN_LEEWAY_SECONDS` (default: `60` — refresh proactively this many seconds before `exp`)
+- `INZHUR_CATALOG_CACHE_TTL_SECONDS` (default: `120` — how long the public asset catalog is cached and shared across tools; `0` disables the cache)
 - `INZHUR_PERSIST_TOKENS` (default: `true` when `.env` exists — save refreshed tokens back to `.env`)
 - `INZHUR_ENV_FILE` (optional explicit path to `.env`)
 
