@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastmcp import FastMCP
@@ -40,7 +41,19 @@ def create_server(
             shared_client = InzhurClient()
         return shared_client
 
-    mcp = FastMCP("inzhur-readonly", instructions=SERVER_INSTRUCTIONS)
+    @asynccontextmanager
+    async def _lifespan(_: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if shared_client is not None:
+                await shared_client.aclose()
+
+    mcp = FastMCP(
+        "inzhur-readonly",
+        instructions=SERVER_INSTRUCTIONS,
+        lifespan=_lifespan,
+    )
 
     @mcp.tool()
     async def get_auth_status() -> dict[str, Any]:

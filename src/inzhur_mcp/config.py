@@ -12,6 +12,7 @@ DEFAULT_API_BASE_URL = "https://api.inzhur.reit"
 DEFAULT_WEB_BASE_URL = "https://www.inzhur.reit"
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_TOKEN_LEEWAY_SECONDS = 60
+DEFAULT_CATALOG_CACHE_TTL_SECONDS = 120.0
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:163.0) Gecko/20100101 Firefox/163.0"
 )
@@ -27,6 +28,7 @@ class InzhurSettings:
     web_base_url: str = DEFAULT_WEB_BASE_URL
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     token_leeway_seconds: int = DEFAULT_TOKEN_LEEWAY_SECONDS
+    catalog_cache_ttl_seconds: float = DEFAULT_CATALOG_CACHE_TTL_SECONDS
     user_agent: str = DEFAULT_USER_AGENT
     env_file: Path | None = None
     persist_tokens: bool = False
@@ -96,10 +98,16 @@ def load_settings(env_file: Path | str | None = None) -> InzhurSettings:
     raw_refresh = os.getenv("INZHUR_REFRESH_TOKEN", "").strip()
     timeout_raw = os.getenv("INZHUR_TIMEOUT_SECONDS", "").strip()
     leeway_raw = os.getenv("INZHUR_TOKEN_LEEWAY_SECONDS", "").strip()
+    cache_ttl_raw = os.getenv("INZHUR_CATALOG_CACHE_TTL_SECONDS", "").strip()
     persist_flag = _parse_bool(os.getenv("INZHUR_PERSIST_TOKENS"))
 
     timeout = float(timeout_raw) if timeout_raw else DEFAULT_TIMEOUT_SECONDS
     leeway = int(leeway_raw) if leeway_raw else DEFAULT_TOKEN_LEEWAY_SECONDS
+    catalog_cache_ttl = (
+        max(0.0, float(cache_ttl_raw))
+        if cache_ttl_raw
+        else DEFAULT_CATALOG_CACHE_TTL_SECONDS
+    )
     persist_tokens = (
         persist_flag
         if persist_flag is not None
@@ -113,6 +121,7 @@ def load_settings(env_file: Path | str | None = None) -> InzhurSettings:
         web_base_url=os.getenv("INZHUR_WEB_BASE_URL", DEFAULT_WEB_BASE_URL).rstrip("/"),
         timeout_seconds=timeout,
         token_leeway_seconds=leeway,
+        catalog_cache_ttl_seconds=catalog_cache_ttl,
         env_file=env_path,
         persist_tokens=persist_tokens,
     )

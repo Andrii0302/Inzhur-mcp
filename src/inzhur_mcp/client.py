@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -44,6 +45,48 @@ class InzhurClient:
         self._last_refreshed_at: str | None = None
         self._refresh_count: int = 0
         self._env_mtime: float | None = self._read_env_mtime()
+        self._api_http_client: httpx.AsyncClient | None = None
+        self._web_http_client: httpx.AsyncClient | None = None
+        self._catalog_lock = asyncio.Lock()
+        self._catalog_cache: list[dict[str, Any]] | None = None
+        self._catalog_cached_at: float | None = None
+
+    async def __aenter__(self) -> InzhurClient:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.aclose()
+
+    def _get_http_client(self, *, is_web: bool) -> httpx.AsyncClient:
+        if is_web:
+            if self._web_http_client is None or self._web_http_client.is_closed:
+                self._web_http_client = httpx.AsyncClient(
+                    base_url=self.settings.web_base_url,
+                    timeout=self.settings.timeout_seconds,
+                    transport=self._web_transport,
+                )
+            return self._web_http_client
+
+        if self._api_http_client is None or self._api_http_client.is_closed:
+            self._api_http_client = httpx.AsyncClient(
+                base_url=self.settings.api_base_url,
+                timeout=self.settings.timeout_seconds,
+                transport=self._api_transport,
+            )
+        return self._api_http_client
+
+    async def aclose(self) -> None:
+        """Close pooled HTTP clients."""
+        for attr in ("_api_http_client", "_web_http_client"):
+            http_client: httpx.AsyncClient | None = getattr(self, attr)
+            if http_client is not None and not http_client.is_closed:
+                await http_client.aclose()
+            setattr(self, attr, None)
+
+    def invalidate_catalog_cache(self) -> None:
+        """Clear any cached public asset catalog."""
+        self._catalog_cache = None
+        self._catalog_cached_at = None
 
     def _read_env_mtime(self) -> float | None:
         env_file = self.settings.env_file
@@ -141,18 +184,14 @@ class InzhurClient:
 
             path = "/auth/api/v1/auth/refresh"
             try:
-                async with httpx.AsyncClient(
-                    base_url=self.settings.api_base_url,
-                    timeout=self.settings.timeout_seconds,
-                    transport=self._api_transport,
-                ) as client:
-                    response = await client.post(
-                        path,
-                        headers=self._refresh_headers(),
-                        content=b"",
-                    )
-                    response.raise_for_status()
-                    payload = response.json()
+                client = self._get_http_client(is_web=False)
+                response = await client.post(
+                    path,
+                    headers=self._refresh_headers(),
+                    content=b"",
+                )
+                response.raise_for_status()
+                payload = response.json()
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if status in (401, 403):
@@ -266,20 +305,18 @@ class InzhurClient:
         else:
             request_headers = headers or self._public_headers()
 
+        is_web = base_url == self.settings.web_base_url and transport is self._web_transport
+
         for attempt in range(2):
             try:
-                async with httpx.AsyncClient(
-                    base_url=base_url,
-                    timeout=self.settings.timeout_seconds,
-                    transport=transport,
-                ) as client:
-                    response = await client.get(
-                        path,
-                        headers=request_headers,
-                        params=params,
-                    )
-                    response.raise_for_status()
-                    return response.json()
+                client = self._get_http_client(is_web=is_web)
+                response = await client.get(
+                    path,
+                    headers=request_headers,
+                    params=params,
+                )
+                response.raise_for_status()
+                return response.json()
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 if status in (401, 403):
@@ -369,12 +406,40 @@ class InzhurClient:
             requires_auth=True,
         )
 
-    async def get_catalog_assets(self) -> list[dict[str, Any]]:
-        """GET https://www.inzhur.reit/dashboard/_api/assets."""
-        return await self._request_json(
-            self.settings.web_base_url,
-            "/dashboard/_api/assets",
-            headers=self._public_headers(),
-            transport=self._web_transport,
-            requires_auth=False,
-        )
+    async def get_catalog_assets(
+        self,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """GET https://www.inzhur.reit/dashboard/_api/assets with optional TTL cache."""
+        ttl = self.settings.catalog_cache_ttl_seconds
+        if (
+            not force_refresh
+            and ttl > 0
+            and self._catalog_cache is not None
+            and self._catalog_cached_at is not None
+            and (time.monotonic() - self._catalog_cached_at) < ttl
+        ):
+            return self._catalog_cache
+
+        async with self._catalog_lock:
+            if (
+                not force_refresh
+                and ttl > 0
+                and self._catalog_cache is not None
+                and self._catalog_cached_at is not None
+                and (time.monotonic() - self._catalog_cached_at) < ttl
+            ):
+                return self._catalog_cache
+
+            catalog = await self._request_json(
+                self.settings.web_base_url,
+                "/dashboard/_api/assets",
+                headers=self._public_headers(),
+                transport=self._web_transport,
+                requires_auth=False,
+            )
+            if ttl > 0 and isinstance(catalog, list):
+                self._catalog_cache = catalog
+                self._catalog_cached_at = time.monotonic()
+            return catalog

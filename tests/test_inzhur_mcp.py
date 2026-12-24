@@ -708,5 +708,60 @@ class AuthLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status["tokenExpiresInSeconds"] > 2000, True)
 
 
+class ClientPoolingAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_ttl_cache_dedup_and_force_refresh(self) -> None:
+        web_calls = 0
+
+        def web_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal web_calls
+            web_calls += 1
+            return httpx.Response(200, json=SAMPLE_CATALOG)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="test-jwt", catalog_cache_ttl_seconds=60.0),
+            web_transport=httpx.MockTransport(web_handler),
+        )
+        try:
+            first, second = await asyncio.gather(
+                client.get_catalog_assets(),
+                client.get_catalog_assets(),
+            )
+            self.assertEqual(len(first), 3)
+            self.assertEqual(len(second), 3)
+            self.assertEqual(web_calls, 1)
+
+            await client.get_catalog_assets()
+            self.assertEqual(web_calls, 1)
+
+            await client.get_catalog_assets(force_refresh=True)
+            self.assertEqual(web_calls, 2)
+
+            client.invalidate_catalog_cache()
+            await client.get_catalog_assets()
+            self.assertEqual(web_calls, 3)
+        finally:
+            await client.aclose()
+
+    async def test_catalog_cache_disabled_and_http_client_reuse(self) -> None:
+        client, recorded = _build_mock_client()
+        client.settings = InzhurSettings(token="test-jwt", catalog_cache_ttl_seconds=0.0)
+        try:
+            await client.get_catalog_assets()
+            first_web = client._web_http_client
+            await client.get_catalog_assets()
+            self.assertIs(client._web_http_client, first_web)
+            self.assertEqual(len(recorded), 2)
+
+            await client.get_broker_account()
+            first_api = client._api_http_client
+            await client.get_me()
+            self.assertIs(client._api_http_client, first_api)
+        finally:
+            await client.aclose()
+
+        self.assertIsNone(client._api_http_client)
+        self.assertIsNone(client._web_http_client)
+
+
 if __name__ == "__main__":
     unittest.main()
