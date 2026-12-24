@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastmcp import FastMCP
 
+from .analytics import (
+    build_portfolio_forecast,
+    build_portfolio_summary,
+    build_upcoming_payouts,
+)
 from .client import InzhurClient, InzhurClientError
 from .formatting import (
     clean_text,
@@ -30,8 +37,42 @@ def create_server(
     client_factory: Callable[[], InzhurClient] | None = None,
 ) -> FastMCP:
     """Create and configure the Inzhur read-only FastMCP server."""
-    get_client = client_factory or InzhurClient
-    mcp = FastMCP("inzhur-readonly", instructions=SERVER_INSTRUCTIONS)
+    shared_client: InzhurClient | None = None
+
+    def get_client() -> InzhurClient:
+        nonlocal shared_client
+        if client_factory is not None:
+            return client_factory()
+        if shared_client is None:
+            shared_client = InzhurClient()
+        return shared_client
+
+    @asynccontextmanager
+    async def _lifespan(_: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if shared_client is not None:
+                await shared_client.aclose()
+
+    mcp = FastMCP(
+        "inzhur-readonly",
+        instructions=SERVER_INSTRUCTIONS,
+        lifespan=_lifespan,
+    )
+
+    @mcp.tool()
+    async def get_auth_status() -> dict[str, Any]:
+        """Return non-sensitive token expiration and auto-refresh lifecycle status."""
+        client = get_client()
+        return client.get_auth_status()
+
+    @mcp.tool()
+    async def refresh_auth() -> dict[str, Any]:
+        """Refresh the Inzhur access token using INZHUR_REFRESH_TOKEN and return updated status."""
+        client = get_client()
+        await client.refresh_access_token(force=True)
+        return client.get_auth_status()
 
     @mcp.tool()
     async def get_profile_status() -> dict[str, Any]:
@@ -100,6 +141,80 @@ def create_server(
         client = get_client()
         data = await client.get_aggregated_incomes()
         return normalize_aggregated_incomes(data)
+
+    @mcp.tool()
+    async def get_portfolio_summary() -> dict[str, Any]:
+        """Return combined portfolio totals, unrealized P&L, realized income, allocation, and weighted bond yield."""
+        client = get_client()
+        raw_broker, raw_assets, catalog, raw_incomes = await asyncio.gather(
+            client.get_broker_account(),
+            client.get_user_assets(),
+            client.get_catalog_assets(),
+            client.get_aggregated_incomes(),
+        )
+        catalog_by_id = {
+            item["id"]: item
+            for item in catalog
+            if isinstance(item, dict) and isinstance(item.get("id"), int)
+        }
+        return build_portfolio_summary(
+            normalize_broker_account(raw_broker),
+            normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
+            catalog,
+            normalize_aggregated_incomes(raw_incomes),
+        )
+
+    @mcp.tool()
+    async def get_upcoming_payouts(
+        from_date: str | None = None,
+        to_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a chronological calendar of upcoming bond coupons/redemptions and expected fund dividends."""
+        client = get_client()
+        raw_assets, catalog, raw_txs = await asyncio.gather(
+            client.get_user_assets(),
+            client.get_catalog_assets(),
+            client.get_transactions(page_size=100),
+        )
+        catalog_by_id = {
+            item["id"]: item
+            for item in catalog
+            if isinstance(item, dict) and isinstance(item.get("id"), int)
+        }
+        return build_upcoming_payouts(
+            normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
+            catalog,
+            raw_txs,
+            from_date=from_date,
+            to_date=to_date,
+        )
+
+    @mcp.tool()
+    async def forecast_portfolio(
+        target_date: str,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Estimate portfolio value and cash payouts on a future YYYY-MM-DD target_date."""
+        client = get_client()
+        raw_broker, raw_assets, catalog, raw_txs = await asyncio.gather(
+            client.get_broker_account(),
+            client.get_user_assets(),
+            client.get_catalog_assets(),
+            client.get_transactions(page_size=100),
+        )
+        catalog_by_id = {
+            item["id"]: item
+            for item in catalog
+            if isinstance(item, dict) and isinstance(item.get("id"), int)
+        }
+        return build_portfolio_forecast(
+            normalize_broker_account(raw_broker),
+            normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
+            catalog,
+            raw_txs,
+            target_date=target_date,
+            as_of=as_of,
+        )
 
     @mcp.tool()
     async def list_assets(

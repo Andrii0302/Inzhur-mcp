@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import os
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
+from inzhur_mcp.auth import inspect_jwt
 from inzhur_mcp.client import InzhurAuthError, InzhurClient, InzhurClientError
-from inzhur_mcp.config import InzhurSettings
+from inzhur_mcp.config import InzhurSettings, load_settings
 from inzhur_mcp.formatting import (
     minor_to_major,
     normalize_aggregated_incomes,
@@ -363,15 +371,24 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tool_names,
             {
+                "get_auth_status",
+                "refresh_auth",
                 "get_profile_status",
                 "get_broker_account",
                 "get_user_assets",
                 "get_transactions",
                 "get_aggregated_incomes",
+                "get_portfolio_summary",
+                "get_upcoming_payouts",
+                "forecast_portfolio",
                 "list_assets",
                 "get_asset_details",
             },
         )
+
+        auth_status = (await server.call_tool("get_auth_status")).structured_content
+        self.assertTrue(auth_status["hasAccessToken"])
+        self.assertFalse(auth_status["hasRefreshToken"])
 
         profile = (await server.call_tool("get_profile_status")).structured_content
         self.assertEqual(profile["firstName"], "Andrii")
@@ -437,6 +454,474 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(InzhurClientError):
             await server_err_client.get_aggregated_incomes()
+
+
+def _make_jwt(payload: dict[str, Any]) -> str:
+    def _b64(data: dict[str, Any]) -> str:
+        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    header = _b64({"alg": "RS256", "typ": "JWT"})
+    body = _b64(payload)
+    return f"{header}.{body}.sig"
+
+
+class AuthLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def test_inspect_jwt_variants(self) -> None:
+        now = 1_800_000_000.0
+        opaque = inspect_jwt("test-jwt", now=now)
+        self.assertFalse(opaque.is_jwt)
+        self.assertFalse(opaque.needs_refresh)
+
+        missing = inspect_jwt(None, now=now)
+        self.assertFalse(missing.is_jwt)
+        self.assertTrue(missing.needs_refresh)
+
+        fresh = inspect_jwt(
+            _make_jwt({"iat": int(now - 60), "exp": int(now + 600)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(fresh.is_jwt)
+        self.assertFalse(fresh.is_expired)
+        self.assertFalse(fresh.needs_refresh)
+        self.assertEqual(fresh.expires_in_seconds, 600)
+
+        expiring_soon = inspect_jwt(
+            _make_jwt({"iat": int(now - 600), "exp": int(now + 30)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(expiring_soon.is_jwt)
+        self.assertFalse(expiring_soon.is_expired)
+        self.assertTrue(expiring_soon.needs_refresh)
+
+        expired = inspect_jwt(
+            _make_jwt({"iat": int(now - 600), "exp": int(now - 10)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(expired.is_jwt)
+        self.assertTrue(expired.is_expired)
+        self.assertTrue(expired.needs_refresh)
+
+    def test_load_settings_env_precedence_over_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                "INZHUR_TOKEN=from-dotenv\nINZHUR_REFRESH_TOKEN=refresh-from-dotenv\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {"INZHUR_TOKEN": "from-harness-env"},
+                clear=True,
+            ):
+                settings = load_settings(env_file=env_path)
+                self.assertEqual(settings.token, "from-harness-env")
+                self.assertEqual(settings.refresh_token, "refresh-from-dotenv")
+                self.assertTrue(settings.persist_tokens)
+
+    async def test_proactive_refresh_and_cookie_rotation(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        recorded: list[httpx.Request] = []
+
+        refresh_attempts = 0
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refresh_attempts
+            recorded.append(request)
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                refresh_attempts += 1
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.headers["x-client-platform"], "web")
+                self.assertEqual(request.headers["x-lang"], "uk")
+                expected_cookie = (
+                    "refreshToken=old-refresh"
+                    if refresh_attempts == 1
+                    else "refreshToken=rotated-refresh"
+                )
+                self.assertIn(expected_cookie, request.headers["cookie"])
+                if refresh_attempts == 1:
+                    self.assertIn(f"accessToken={expired_jwt}", request.headers["cookie"])
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                    headers={"Set-Cookie": "refreshToken=rotated-refresh; Path=/; HttpOnly"},
+                )
+            if request.url.path == "/core/api/v1/users/broker-account":
+                self.assertEqual(request.headers["authorization"], f"Bearer {fresh_jwt}")
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            return httpx.Response(404, json={"error": "not found"})
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=expired_jwt, refresh_token="old-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        broker = await client.get_broker_account()
+        self.assertEqual(broker["totalBalanceUAH"], 15644211)
+        self.assertEqual(
+            [r.url.path for r in recorded],
+            ["/auth/api/v1/auth/refresh", "/core/api/v1/users/broker-account"],
+        )
+
+        status = client.get_auth_status()
+        self.assertTrue(status["hasAccessToken"])
+        self.assertTrue(status["hasRefreshToken"])
+        self.assertFalse(status["isTokenExpired"])
+        self.assertEqual(status["refreshCount"], 1)
+        self.assertIsNotNone(status["lastRefreshedAt"])
+
+        # Subsequent call reuses fresh_jwt and rotated refresh token without refreshing again
+        await client.get_broker_account()
+        self.assertEqual(len(recorded), 3)
+
+        # Force refresh uses rotated refresh token
+        server = create_server(lambda: client)
+        refreshed = (await server.call_tool("refresh_auth")).structured_content
+        self.assertEqual(refreshed["refreshCount"], 2)
+        self.assertIn("refreshToken=rotated-refresh", recorded[-1].headers["cookie"])
+        self.assertNotIn(fresh_jwt, json.dumps(refreshed))
+
+    async def test_refresh_only_startup_without_access_token(self) -> None:
+        now = time.time()
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        recorded: list[httpx.Request] = []
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request)
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                self.assertNotIn("authorization", request.headers)
+                self.assertEqual(request.headers["cookie"], "refreshToken=only-refresh")
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                )
+            if request.url.path == "/cms/api/users/me":
+                self.assertEqual(request.headers["authorization"], f"Bearer {fresh_jwt}")
+                return httpx.Response(200, json=SAMPLE_ME)
+            return httpx.Response(404)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=None, refresh_token="only-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        me = await client.get_me()
+        self.assertEqual(me["firstName"], "Andrii")
+        self.assertEqual(
+            [r.url.path for r in recorded],
+            ["/auth/api/v1/auth/refresh", "/cms/api/users/me"],
+        )
+
+    async def test_reactive_refresh_on_401_and_concurrent_dedup(self) -> None:
+        now = time.time()
+        initial_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 1800)})
+        refresh_calls = 0
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refresh_calls
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                refresh_calls += 1
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                )
+            if request.headers.get("authorization") != f"Bearer {fresh_jwt}":
+                return httpx.Response(401, json={"error": "revoked"})
+            if request.url.path == "/core/api/v1/users/broker-account":
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            if request.url.path == "/core/api/v1/users/incomes/aggregated":
+                return httpx.Response(200, json=SAMPLE_INCOMES)
+            return httpx.Response(404)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=initial_jwt, refresh_token="ref-1"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        broker, incomes = await asyncio.gather(
+            client.get_broker_account(),
+            client.get_aggregated_incomes(),
+        )
+        self.assertEqual(broker["totalBalanceUAH"], 15644211)
+        self.assertEqual(incomes["lastMonth"]["UAH"], 9554)
+        self.assertEqual(refresh_calls, 1)
+
+    async def test_refresh_failure_raises_auth_error(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"mode": "unauthenticated", "accessToken": None})
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=expired_jwt, refresh_token="bad-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        with self.assertRaises(InzhurAuthError):
+            await client.get_me()
+
+    async def test_persists_refreshed_tokens_and_reloads_manual_env_edits(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        manual_jwt = _make_jwt({"iat": int(now), "exp": int(now + 3600)})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                f"INZHUR_TOKEN={expired_jwt}\nINZHUR_REFRESH_TOKEN=ref-1\n",
+                encoding="utf-8",
+            )
+
+            def api_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/auth/api/v1/auth/refresh":
+                    return httpx.Response(
+                        200,
+                        json={"mode": "authenticated", "accessToken": fresh_jwt},
+                        headers={"Set-Cookie": "refreshToken=ref-2; Path=/"},
+                    )
+                if request.url.path == "/cms/api/users/me":
+                    return httpx.Response(200, json=SAMPLE_ME)
+                return httpx.Response(404)
+
+            client = InzhurClient(
+                settings=InzhurSettings(
+                    token=expired_jwt,
+                    refresh_token="ref-1",
+                    env_file=env_path,
+                    persist_tokens=True,
+                ),
+                api_transport=httpx.MockTransport(api_handler),
+            )
+            await client.get_me()
+            saved = env_path.read_text(encoding="utf-8")
+            self.assertIn(f"INZHUR_TOKEN={fresh_jwt}", saved)
+            self.assertIn("INZHUR_REFRESH_TOKEN=ref-2", saved)
+
+            # Simulate user manually updating .env on disk with a brand-new token
+            time.sleep(0.02)
+            env_path.write_text(
+                f"INZHUR_TOKEN={manual_jwt}\nINZHUR_REFRESH_TOKEN=ref-manual\n",
+                encoding="utf-8",
+            )
+            status = client.get_auth_status()
+            self.assertEqual(status["tokenExpiresInSeconds"] > 2000, True)
+
+
+class ClientPoolingAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_ttl_cache_dedup_and_force_refresh(self) -> None:
+        web_calls = 0
+
+        def web_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal web_calls
+            web_calls += 1
+            return httpx.Response(200, json=SAMPLE_CATALOG)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="test-jwt", catalog_cache_ttl_seconds=60.0),
+            web_transport=httpx.MockTransport(web_handler),
+        )
+        try:
+            first, second = await asyncio.gather(
+                client.get_catalog_assets(),
+                client.get_catalog_assets(),
+            )
+            self.assertEqual(len(first), 3)
+            self.assertEqual(len(second), 3)
+            self.assertEqual(web_calls, 1)
+
+            await client.get_catalog_assets()
+            self.assertEqual(web_calls, 1)
+
+            await client.get_catalog_assets(force_refresh=True)
+            self.assertEqual(web_calls, 2)
+
+            client.invalidate_catalog_cache()
+            await client.get_catalog_assets()
+            self.assertEqual(web_calls, 3)
+        finally:
+            await client.aclose()
+
+    async def test_catalog_cache_disabled_and_http_client_reuse(self) -> None:
+        client, recorded = _build_mock_client()
+        client.settings = InzhurSettings(token="test-jwt", catalog_cache_ttl_seconds=0.0)
+        try:
+            await client.get_catalog_assets()
+            first_web = client._web_http_client
+            await client.get_catalog_assets()
+            self.assertIs(client._web_http_client, first_web)
+            self.assertEqual(len(recorded), 2)
+
+            await client.get_broker_account()
+            first_api = client._api_http_client
+            await client.get_me()
+            self.assertIs(client._api_http_client, first_api)
+        finally:
+            await client.aclose()
+
+        self.assertIsNone(client._api_http_client)
+        self.assertIsNone(client._web_http_client)
+
+
+class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_summary_payouts_and_forecast_tools(self) -> None:
+        from datetime import date
+        from inzhur_mcp.analytics import parse_kyiv_date
+
+        # Verify Kyiv DST date mapping for OVDP UTC timestamps
+        self.assertEqual(parse_kyiv_date("2027-06-08T21:00:00.000Z"), date(2027, 6, 9))
+        self.assertEqual(parse_kyiv_date("2026-12-09T22:00:00.000Z"), date(2026, 12, 10))
+
+        # Enrich catalog and transactions with REIT yield indicator & dividend history
+        catalog = [dict(c) for c in SAMPLE_CATALOG]
+        reit_cat = dict(catalog[0])
+        reit_details = dict(reit_cat["assetDetails"])
+        reit_details["indicators"] = [
+            *reit_details["indicators"],
+            {"title": "Прогнозована дохідність", "value": "від 9,5%, річних у USD"},
+        ]
+        reit_cat["assetDetails"] = reit_details
+        catalog[0] = reit_cat
+
+        # Add a second bond with future schedule and MilTech-style capitalization fund
+        miltech_cat = {
+            "id": 48,
+            "slug": "inzhur-miltech",
+            "type": "fund",
+            "status": "active",
+            "title": "Inzhur MilTech",
+            "assetDetails": {
+                "hasDistributions": False,
+                "indicators": [
+                    {
+                        "title": "Прогнозована середньорічна проста дохідність фонду за три роки",
+                        "value": "25-29% річних в UAH (капіталізація)",
+                    }
+                ],
+                "forecasts": [{"type": "fixed-unit-price-v1"}],
+            },
+        }
+        bond44 = dict(catalog[1])
+        bond44_details = dict(bond44["assetDetails"])
+        bond44_details["paymentSchedule"] = [
+            {"id": 159, "date": "2027-05-26T00:00:00.000Z", "amount": "4895"},
+            {"id": 160, "date": "2027-05-26T00:00:00.000Z", "amount": "100000"},
+        ]
+        bond44["assetDetails"] = bond44_details
+        catalog[1] = bond44
+        catalog.append(miltech_cat)
+
+        user_assets = {
+            "assets": [
+                *SAMPLE_USER_ASSETS["assets"],
+                {
+                    "id": 48,
+                    "type": "fund",
+                    "prices": {"buy": 1087.7113, "sell": 1082.2727, "nav": 1087.7113},
+                    "userSettings": {"distributionPreferenceMode": "BANK"},
+                    "details": {
+                        "certificatesOwnedQuantity": 40,
+                        "investedUAH": 4155328,
+                        "investedUSD": 92478,
+                        "totalAmountUAH": 4329091,
+                        "totalAmountUSD": 95921,
+                    },
+                },
+            ]
+        }
+        txs = [
+            *SAMPLE_TRANSACTIONS,
+            {
+                "id": 8661790,
+                "amount": 9569,
+                "type": "Dividend crediting",
+                "distributionType": "DIVIDEND",
+                "externalCreatedAt": "2026-12-09T22:27:00.000Z",
+                "asset": {"id": 21, "type": "fund", "name": "Inzhur REIT"},
+            },
+            {
+                "id": 8661791,
+                "amount": 1339,
+                "type": "Dividend tax",
+                "distributionType": "DIVIDEND",
+                "externalCreatedAt": "2026-12-09T22:27:01.000Z",
+                "asset": {"id": 21, "type": "fund", "name": "Inzhur REIT"},
+            },
+        ]
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/core/api/v1/users/broker-account":
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            if path == "/core/api/v1/user-assets":
+                return httpx.Response(200, json=user_assets)
+            if path == "/core/api/v1/users/transactions":
+                return httpx.Response(200, json=txs)
+            if path == "/core/api/v1/users/incomes/aggregated":
+                return httpx.Response(200, json=SAMPLE_INCOMES)
+            return httpx.Response(404)
+
+        def web_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=catalog)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="test-jwt"),
+            api_transport=httpx.MockTransport(api_handler),
+            web_transport=httpx.MockTransport(web_handler),
+        )
+        server = create_server(lambda: client)
+
+        summary = (await server.call_tool("get_portfolio_summary")).structured_content
+        self.assertEqual(summary["positionCount"], 3)
+        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3464.03)
+        self.assertEqual(summary["expectedMonthlyDividends"]["UAH"], 96.91)
+        self.assertEqual(summary["weightedBondSellYieldPct"], 15.1)
+        self.assertIn("fund", summary["allocationByType"])
+        self.assertIn("bond", summary["allocationByType"])
+
+        payouts = (
+            await server.call_tool(
+                "get_upcoming_payouts",
+                {"from_date": "2026-12-25", "to_date": "2027-06-01"},
+            )
+        ).structured_content
+        # 5 REIT monthly dividends (Jan-May 10th) + 1 bond coupon + 1 bond principal (May 26)
+        self.assertEqual(payouts["payoutCount"], 7)
+        bond_payouts = [p for p in payouts["payouts"] if p["assetType"] == "bond"]
+        self.assertEqual({p["payoutType"] for p in bond_payouts}, {"coupon", "principal"})
+        self.assertEqual(payouts["totals"]["principalUAH"], 1000.0)
+
+        forecast_mar = (
+            await server.call_tool(
+                "forecast_portfolio",
+                {"as_of": "2026-12-24", "target_date": "2027-03-01"},
+            )
+        ).structured_content
+        self.assertEqual(forecast_mar["daysHorizon"], 67)
+        self.assertGreater(
+            forecast_mar["projectedTotalPortfolioUAH"]["low"],
+            forecast_mar["currentTotalUAH"],
+        )
+        self.assertGreater(
+            forecast_mar["projectedTotalPortfolioUAH"]["high"],
+            forecast_mar["projectedTotalPortfolioUAH"]["low"],
+        )
+        # Reinvested REIT dividends stay inside asset value, not cash payouts
+        self.assertEqual(forecast_mar["projectedPayoutsReceivedUAH"]["netUAH"], 0.0)
+
+        # Past maturity date: bond converts into cash payouts
+        forecast_post_mat = (
+            await server.call_tool(
+                "forecast_portfolio",
+                {"as_of": "2026-12-24", "target_date": "2027-06-01"},
+            )
+        ).structured_content
+        self.assertGreaterEqual(
+            forecast_post_mat["projectedPayoutsReceivedUAH"]["netUAH"], 1048.95
+        )
 
 
 if __name__ == "__main__":

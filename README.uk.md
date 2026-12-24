@@ -12,8 +12,9 @@ MCP-сервер із доступом лише для читання (read-only
 src/inzhur_mcp/
 ├── __init__.py      # Експорти пакета (create_server, main, mcp)
 ├── __main__.py      # Точка входу `python -m inzhur_mcp`
-├── config.py        # Завантаження конфігурації (.env / INZHUR_TOKEN)
-├── client.py        # Асинхронний InzhurClient для api.inzhur.reit та www.inzhur.reit
+├── config.py        # Завантаження конфігурації та збереження токенів у .env
+├── auth.py          # Допоміжні функції перевірки терміну дії JWT
+├── client.py        # Асинхронний InzhurClient із автооновленням токенів і каталогом
 ├── formatting.py    # Нормалізація одиниць і відповідей каталогу
 ├── server.py        # Екземпляр FastMCP та read-only інструменти
 └── main.py          # Точка входу для сумісності
@@ -23,21 +24,33 @@ tests/
 
 ## Налаштування
 
-Скопіюйте `.env_example` у `.env` в корені проєкту та вкажіть ваш JWT bearer-токен Inzhur:
+Скопіюйте `.env_example` у `.env` в корені проєкту та вкажіть ваш JWT bearer-токен Inzhur (а також опційний `INZHUR_REFRESH_TOKEN` для автоматичного оновлення токена):
 
 ```env
 INZHUR_TOKEN=eyJ...
+INZHUR_REFRESH_TOKEN=...
 ```
 
+Як працює життєвий цикл токенів:
+- Якщо задано `INZHUR_REFRESH_TOKEN` (значення cookie `refreshToken` із браузера на `inzhur.reit`), сервер автоматично оновлює прострочений або майже прострочений JWT через `POST /auth/api/v1/auth/refresh` перед запитом (або при повторі після `401`/`403`) і зберігає оновлені токени назад у `.env`, якщо файл існує.
+- Сервер також може стартувати лише з `INZHUR_REFRESH_TOKEN`, а ручні зміни у `.env` на диску підхоплюються автоматично без перезапуску MCP-сервера.
+- Явні змінні середовища (наприклад, із блоку `env` вашого MCP-клієнта) мають пріоритет над `.env` під час запуску.
+
 Опційні змінні середовища:
+- `INZHUR_REFRESH_TOKEN` (значення cookie для автоматичного оновлення `INZHUR_TOKEN`)
 - `INZHUR_API_BASE_URL` (за замовчуванням: `https://api.inzhur.reit`)
 - `INZHUR_WEB_BASE_URL` (за замовчуванням: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (за замовчуванням: `15.0`)
+- `INZHUR_TOKEN_LEEWAY_SECONDS` (за замовчуванням: `60` — завчасне оновлення за стільки секунд до `exp`)
+- `INZHUR_PERSIST_TOKENS` (за замовчуванням: `true`, якщо існує `.env` — зберігати оновлені токени у `.env`)
+- `INZHUR_ENV_FILE` (опційний явний шлях до `.env`)
 
 ## Доступні інструменти
 
 | Інструмент | Ендпоінт | Потрібна авторизація | Опис |
 | --- | --- | --- | --- |
+| `get_auth_status` | Локально / `.env` | Ні | Неконфіденційний статус терміну дії токена та автооновлення |
+| `refresh_auth` | `POST /auth/api/v1/auth/refresh` | Refresh cookie | Примусове оновлення `INZHUR_TOKEN` через `INZHUR_REFRESH_TOKEN` |
 | `get_profile_status` | `GET /cms/api/users/me` | Так | Неконфіденційний статус акаунта та прапорці онбордингу |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Так | Баланси брокерського рахунку та деталізація (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Так | Придбані фонди й облігації, збагачені метаданими каталогу |
@@ -70,7 +83,8 @@ uv sync
         "inzhur-mcp"
       ],
       "env": {
-        "INZHUR_TOKEN": "eyJ..."
+        "INZHUR_TOKEN": "eyJ...",
+        "INZHUR_REFRESH_TOKEN": "..."
       }
     }
   }
@@ -79,7 +93,7 @@ uv sync
 
 Примітки:
 - На Windows замініть `/path/to/inzhur-mcp` на абсолютний шлях (наприклад, `C:\\Users\\<user>\\Desktop\\inzhur-mcp`).
-- Якщо ви вже зберегли `INZHUR_TOKEN` у файлі `.env` у каталозі проєкту (і клієнт запускає команду через `uv --directory ...`), блок `"env"` можна опустити. Майте на увазі, що `load_dotenv(override=True)` надає перевагу значенням із `.env` у робочій директорії над змінними середовища процесу.
+- Якщо ви вже зберегли `INZHUR_TOKEN` і `INZHUR_REFRESH_TOKEN` у файлі `.env` у каталозі проєкту (і клієнт запускає команду через `uv --directory ...`), блок `"env"` можна опустити. Явні змінні в `"env"` клієнта мають пріоритет над `.env` при старті (`load_dotenv(override=False)`), а `.env` використовується як резервний варіант і оновлюється після refresh.
 - Якщо `uv` не знайдено у `PATH` клієнта, вкажіть повний шлях до виконуваного файлу `uv` (наприклад, `C:\\Users\\<user>\\.local\\bin\\uv.exe` або `~/.local/bin/uv`) або запускайте напряму Python із віртуального середовища проєкту:
 
 ```json

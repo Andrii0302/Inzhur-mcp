@@ -12,8 +12,9 @@ All monetary values returned in UAH and USD are normalized from API minor units 
 src/inzhur_mcp/
 ├── __init__.py      # Package exports (create_server, main, mcp)
 ├── __main__.py      # `python -m inzhur_mcp` entrypoint
-├── config.py        # Environment loading (.env / INZHUR_TOKEN)
-├── client.py        # Async InzhurClient for api.inzhur.reit and www.inzhur.reit
+├── config.py        # Environment loading & .env token persistence
+├── auth.py          # JWT expiration inspection helpers
+├── client.py        # Async InzhurClient with auto-refresh & public catalog calls
 ├── formatting.py    # Minor-to-major unit & catalog response normalizers
 ├── server.py        # FastMCP instance & read-only tools
 └── main.py          # Compatibility entrypoint
@@ -23,21 +24,33 @@ tests/
 
 ## Configuration
 
-Copy `.env_example` to `.env` in the project root and set your Inzhur JWT bearer token:
+Copy `.env_example` to `.env` in the project root and set your Inzhur JWT bearer token (and optional `INZHUR_REFRESH_TOKEN` cookie for automatic token renewal):
 
 ```env
 INZHUR_TOKEN=eyJ...
+INZHUR_REFRESH_TOKEN=...
 ```
 
+How token lifecycle works:
+- When `INZHUR_REFRESH_TOKEN` (from the `refreshToken` browser cookie on `inzhur.reit`) is set, the server automatically refreshes expired/expiring JWTs via `POST /auth/api/v1/auth/refresh` before making requests (or on `401`/`403` retry) and persists rotated tokens back to `.env` if present.
+- You can also start with only `INZHUR_REFRESH_TOKEN` set, or edit `.env` on disk while the server is running (changes are picked up automatically without restart).
+- Explicit environment variables (e.g. from an MCP harness `env` block) take precedence over `.env` on startup.
+
 Optional environment variables:
+- `INZHUR_REFRESH_TOKEN` (cookie value used to renew `INZHUR_TOKEN` automatically)
 - `INZHUR_API_BASE_URL` (default: `https://api.inzhur.reit`)
 - `INZHUR_WEB_BASE_URL` (default: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (default: `15.0`)
+- `INZHUR_TOKEN_LEEWAY_SECONDS` (default: `60` — refresh proactively this many seconds before `exp`)
+- `INZHUR_PERSIST_TOKENS` (default: `true` when `.env` exists — save refreshed tokens back to `.env`)
+- `INZHUR_ENV_FILE` (optional explicit path to `.env`)
 
 ## Available Tools
 
 | Tool | Source Endpoint | Auth Required | Description |
 | --- | --- | --- | --- |
+| `get_auth_status` | Local / `.env` | No | Non-sensitive token expiration and auto-refresh status |
+| `refresh_auth` | `POST /auth/api/v1/auth/refresh` | Refresh cookie | Force-refresh `INZHUR_TOKEN` using `INZHUR_REFRESH_TOKEN` |
 | `get_profile_status` | `GET /cms/api/users/me` | Yes | Non-sensitive account status and onboarding flags |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Yes | Broker account balances and breakdown (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Yes | Owned funds & bonds, enriched with catalog metadata |
@@ -70,7 +83,8 @@ Add the following entry to your MCP harness configuration file (e.g. `mcp_config
         "inzhur-mcp"
       ],
       "env": {
-        "INZHUR_TOKEN": "eyJ..."
+        "INZHUR_TOKEN": "eyJ...",
+        "INZHUR_REFRESH_TOKEN": "..."
       }
     }
   }
@@ -79,7 +93,7 @@ Add the following entry to your MCP harness configuration file (e.g. `mcp_config
 
 Notes:
 - On Windows, replace `/path/to/inzhur-mcp` with the absolute path (for example, `C:\\Users\\<user>\\Desktop\\inzhur-mcp`).
-- If you already placed `INZHUR_TOKEN` in the project's `.env` file (and launch via `uv --directory ...`), you can omit the `"env"` block. Note that `load_dotenv(override=True)` prefers values from `.env` in the working directory over process environment variables.
+- If you already placed `INZHUR_TOKEN` and `INZHUR_REFRESH_TOKEN` in the project's `.env` file (and launch via `uv --directory ...`), you can omit the `"env"` block. Explicit harness `"env"` variables override `.env` on startup (`load_dotenv(override=False)`), while `.env` is used as fallback and updated when tokens refresh.
 - If `uv` is not on your harness `PATH`, specify the full path to `uv` (e.g. `C:\\Users\\<user>\\.local\\bin\\uv.exe` or `~/.local/bin/uv`) or invoke Python directly from the virtual environment:
 
 ```json
