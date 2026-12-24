@@ -90,7 +90,10 @@ def create_server(
         """Return non-sensitive account status and onboarding flags from /cms/api/users/me."""
         client = get_client()
         data = await client.get_me()
-        return normalize_profile_status(data)
+        result = normalize_profile_status(data)
+        # Read after the call so a proactive refresh is reflected.
+        result["authMessage"] = client.get_auth_status()["message"]
+        return result
 
     @mcp.tool()
     async def get_broker_account() -> dict[str, Any]:

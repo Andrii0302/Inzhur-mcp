@@ -393,6 +393,7 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
 
         profile = (await server.call_tool("get_profile_status")).structured_content
         self.assertEqual(profile["firstName"], "Andrii")
+        self.assertIn("expiry is unknown", profile["authMessage"])  # "test-jwt" is not a JWT
 
         broker = (await server.call_tool("get_broker_account")).structured_content
         self.assertEqual(broker["totalBalanceUAH"], 156442.11)
@@ -1092,6 +1093,23 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(Exception):
             await server.call_tool("get_transactions", {"date_from": "nope"})
+
+
+class AuthMessageTests(unittest.TestCase):
+    def test_expiry_messages(self) -> None:
+        now = int(time.time())
+        soon = _make_jwt({"exp": now + 3 * 3600 + 600})
+        client = InzhurClient(InzhurSettings(token=soon))
+        msg = client.get_auth_status()["message"]
+        self.assertIn("expires in 3h", msg)
+        self.assertIn("cannot be renewed", msg)
+
+        client = InzhurClient(InzhurSettings(token=soon, refresh_token="r"))
+        self.assertIn("auto-refresh is enabled", client.get_auth_status()["message"])
+
+        expired = _make_jwt({"exp": now - 100})
+        client = InzhurClient(InzhurSettings(token=expired))
+        self.assertIn("EXPIRED", client.get_auth_status()["message"])
 
 
 if __name__ == "__main__":

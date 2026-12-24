@@ -262,6 +262,31 @@ class InzhurClient:
 
         return self._access_token
 
+    def _auth_message(self, info: Any) -> str:
+        """Human-readable token lifecycle message (never includes token contents)."""
+        auto = bool(self._refresh_token)
+        if not self._access_token:
+            return (
+                "No access token set; it will be obtained via INZHUR_REFRESH_TOKEN."
+                if auto
+                else "No INZHUR_TOKEN set and no INZHUR_REFRESH_TOKEN to obtain one."
+            )
+        secs = info.expires_in_seconds
+        if secs is None:
+            return "Access token expiry is unknown (not a decodable JWT)."
+        if secs <= 0:
+            return (
+                "Access token is expired; it will be refreshed automatically on the next call."
+                if auto
+                else "Access token is EXPIRED and no INZHUR_REFRESH_TOKEN is set; update INZHUR_TOKEN."
+            )
+        hours, rem = divmod(secs, 3600)
+        text = f"{hours}h {rem // 60}m" if hours else f"{rem // 60}m {rem % 60}s"
+        base = f"Access token expires in {text}"
+        if auto:
+            return f"{base}; auto-refresh is enabled."
+        return f"{base}; no INZHUR_REFRESH_TOKEN set, so it cannot be renewed automatically."
+
     def get_auth_status(self) -> dict[str, Any]:
         """Return non-sensitive token and refresh lifecycle status."""
         self._sync_env_file_if_changed()
@@ -277,6 +302,7 @@ class InzhurClient:
             "tokenIssuedAt": info.issued_at,
             "tokenExpiresAt": info.expires_at,
             "tokenExpiresInSeconds": info.expires_in_seconds,
+            "message": self._auth_message(info),
             "isTokenExpired": info.is_expired,
             "needsRefresh": info.needs_refresh if self._access_token else True,
             "lastRefreshedAt": self._last_refreshed_at,
