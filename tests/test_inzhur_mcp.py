@@ -378,6 +378,9 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "get_user_assets",
                 "get_transactions",
                 "get_aggregated_incomes",
+                "get_portfolio_summary",
+                "get_upcoming_payouts",
+                "forecast_portfolio",
                 "list_assets",
                 "get_asset_details",
             },
@@ -761,6 +764,164 @@ class ClientPoolingAndCacheTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(client._api_http_client)
         self.assertIsNone(client._web_http_client)
+
+
+class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_summary_payouts_and_forecast_tools(self) -> None:
+        from datetime import date
+        from inzhur_mcp.analytics import parse_kyiv_date
+
+        # Verify Kyiv DST date mapping for OVDP UTC timestamps
+        self.assertEqual(parse_kyiv_date("2027-06-08T21:00:00.000Z"), date(2027, 6, 9))
+        self.assertEqual(parse_kyiv_date("2026-12-09T22:00:00.000Z"), date(2026, 12, 10))
+
+        # Enrich catalog and transactions with REIT yield indicator & dividend history
+        catalog = [dict(c) for c in SAMPLE_CATALOG]
+        reit_cat = dict(catalog[0])
+        reit_details = dict(reit_cat["assetDetails"])
+        reit_details["indicators"] = [
+            *reit_details["indicators"],
+            {"title": "Прогнозована дохідність", "value": "від 9,5%, річних у USD"},
+        ]
+        reit_cat["assetDetails"] = reit_details
+        catalog[0] = reit_cat
+
+        # Add a second bond with future schedule and MilTech-style capitalization fund
+        miltech_cat = {
+            "id": 48,
+            "slug": "inzhur-miltech",
+            "type": "fund",
+            "status": "active",
+            "title": "Inzhur MilTech",
+            "assetDetails": {
+                "hasDistributions": False,
+                "indicators": [
+                    {
+                        "title": "Прогнозована середньорічна проста дохідність фонду за три роки",
+                        "value": "25-29% річних в UAH (капіталізація)",
+                    }
+                ],
+                "forecasts": [{"type": "fixed-unit-price-v1"}],
+            },
+        }
+        bond44 = dict(catalog[1])
+        bond44_details = dict(bond44["assetDetails"])
+        bond44_details["paymentSchedule"] = [
+            {"id": 159, "date": "2027-05-26T00:00:00.000Z", "amount": "4895"},
+            {"id": 160, "date": "2027-05-26T00:00:00.000Z", "amount": "100000"},
+        ]
+        bond44["assetDetails"] = bond44_details
+        catalog[1] = bond44
+        catalog.append(miltech_cat)
+
+        user_assets = {
+            "assets": [
+                *SAMPLE_USER_ASSETS["assets"],
+                {
+                    "id": 48,
+                    "type": "fund",
+                    "prices": {"buy": 1087.7113, "sell": 1082.2727, "nav": 1087.7113},
+                    "userSettings": {"distributionPreferenceMode": "BANK"},
+                    "details": {
+                        "certificatesOwnedQuantity": 40,
+                        "investedUAH": 4155328,
+                        "investedUSD": 92478,
+                        "totalAmountUAH": 4329091,
+                        "totalAmountUSD": 95921,
+                    },
+                },
+            ]
+        }
+        txs = [
+            *SAMPLE_TRANSACTIONS,
+            {
+                "id": 8661790,
+                "amount": 9569,
+                "type": "Dividend crediting",
+                "distributionType": "DIVIDEND",
+                "externalCreatedAt": "2026-12-09T22:27:00.000Z",
+                "asset": {"id": 21, "type": "fund", "name": "Inzhur REIT"},
+            },
+            {
+                "id": 8661791,
+                "amount": 1339,
+                "type": "Dividend tax",
+                "distributionType": "DIVIDEND",
+                "externalCreatedAt": "2026-12-09T22:27:01.000Z",
+                "asset": {"id": 21, "type": "fund", "name": "Inzhur REIT"},
+            },
+        ]
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/core/api/v1/users/broker-account":
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            if path == "/core/api/v1/user-assets":
+                return httpx.Response(200, json=user_assets)
+            if path == "/core/api/v1/users/transactions":
+                return httpx.Response(200, json=txs)
+            if path == "/core/api/v1/users/incomes/aggregated":
+                return httpx.Response(200, json=SAMPLE_INCOMES)
+            return httpx.Response(404)
+
+        def web_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=catalog)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="test-jwt"),
+            api_transport=httpx.MockTransport(api_handler),
+            web_transport=httpx.MockTransport(web_handler),
+        )
+        server = create_server(lambda: client)
+
+        summary = (await server.call_tool("get_portfolio_summary")).structured_content
+        self.assertEqual(summary["positionCount"], 3)
+        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3464.03)
+        self.assertEqual(summary["expectedMonthlyDividends"]["UAH"], 96.91)
+        self.assertEqual(summary["weightedBondSellYieldPct"], 15.1)
+        self.assertIn("fund", summary["allocationByType"])
+        self.assertIn("bond", summary["allocationByType"])
+
+        payouts = (
+            await server.call_tool(
+                "get_upcoming_payouts",
+                {"from_date": "2026-12-25", "to_date": "2027-06-01"},
+            )
+        ).structured_content
+        # 5 REIT monthly dividends (Jan-May 10th) + 1 bond coupon + 1 bond principal (May 26)
+        self.assertEqual(payouts["payoutCount"], 7)
+        bond_payouts = [p for p in payouts["payouts"] if p["assetType"] == "bond"]
+        self.assertEqual({p["payoutType"] for p in bond_payouts}, {"coupon", "principal"})
+        self.assertEqual(payouts["totals"]["principalUAH"], 1000.0)
+
+        forecast_mar = (
+            await server.call_tool(
+                "forecast_portfolio",
+                {"as_of": "2026-12-24", "target_date": "2027-03-01"},
+            )
+        ).structured_content
+        self.assertEqual(forecast_mar["daysHorizon"], 67)
+        self.assertGreater(
+            forecast_mar["projectedTotalPortfolioUAH"]["low"],
+            forecast_mar["currentTotalUAH"],
+        )
+        self.assertGreater(
+            forecast_mar["projectedTotalPortfolioUAH"]["high"],
+            forecast_mar["projectedTotalPortfolioUAH"]["low"],
+        )
+        # Reinvested REIT dividends stay inside asset value, not cash payouts
+        self.assertEqual(forecast_mar["projectedPayoutsReceivedUAH"]["netUAH"], 0.0)
+
+        # Past maturity date: bond converts into cash payouts
+        forecast_post_mat = (
+            await server.call_tool(
+                "forecast_portfolio",
+                {"as_of": "2026-12-24", "target_date": "2027-06-01"},
+            )
+        ).structured_content
+        self.assertGreaterEqual(
+            forecast_post_mat["projectedPayoutsReceivedUAH"]["netUAH"], 1048.95
+        )
 
 
 if __name__ == "__main__":
