@@ -45,6 +45,7 @@ class InzhurClient:
         self._last_refreshed_at: str | None = None
         self._refresh_count: int = 0
         self._env_mtime: float | None = self._read_env_mtime()
+        self._adopt_newer_env_tokens()
         self._api_http_client: httpx.AsyncClient | None = None
         self._web_http_client: httpx.AsyncClient | None = None
         self._catalog_lock = asyncio.Lock()
@@ -111,6 +112,31 @@ class InzhurClient:
         if refresh_token:
             self._refresh_token = refresh_token
         self._env_mtime = current_mtime
+
+    def _adopt_newer_env_tokens(self) -> None:
+        """Prefer `.env` tokens persisted by a previous refresh over stale harness env values.
+
+        Refresh tokens rotate, so after a refresh the harness-provided copy is no longer
+        valid. When `.env` holds an access token that outlives the configured one, adopt
+        both of its tokens.
+        """
+        env_file = self.settings.env_file
+        if env_file is None or not env_file.is_file():
+            return
+        token, refresh_token = read_env_tokens(env_file)
+        if not token or token == self._access_token:
+            return
+
+        def _exp(value: str | None) -> float:
+            info = inspect_jwt(value)
+            if not info.is_jwt or info.expires_in_seconds is None:
+                return float("-inf")
+            return float(info.expires_in_seconds)
+
+        if _exp(token) > _exp(self._access_token):
+            self._access_token = token
+            if refresh_token:
+                self._refresh_token = refresh_token
 
     def _persist_tokens(self) -> None:
         env_file = self.settings.env_file
@@ -262,6 +288,31 @@ class InzhurClient:
 
         return self._access_token
 
+    def _auth_message(self, info: Any) -> str:
+        """Human-readable token lifecycle message (never includes token contents)."""
+        auto = bool(self._refresh_token)
+        if not self._access_token:
+            return (
+                "No access token set; it will be obtained via INZHUR_REFRESH_TOKEN."
+                if auto
+                else "No INZHUR_TOKEN set and no INZHUR_REFRESH_TOKEN to obtain one."
+            )
+        secs = info.expires_in_seconds
+        if secs is None:
+            return "Access token expiry is unknown (not a decodable JWT)."
+        if secs <= 0:
+            return (
+                "Access token is expired; it will be refreshed automatically on the next call."
+                if auto
+                else "Access token is EXPIRED and no INZHUR_REFRESH_TOKEN is set; update INZHUR_TOKEN."
+            )
+        hours, rem = divmod(secs, 3600)
+        text = f"{hours}h {rem // 60}m" if hours else f"{rem // 60}m {rem % 60}s"
+        base = f"Access token expires in {text}"
+        if auto:
+            return f"{base}; auto-refresh is enabled."
+        return f"{base}; no INZHUR_REFRESH_TOKEN set, so it cannot be renewed automatically."
+
     def get_auth_status(self) -> dict[str, Any]:
         """Return non-sensitive token and refresh lifecycle status."""
         self._sync_env_file_if_changed()
@@ -277,6 +328,7 @@ class InzhurClient:
             "tokenIssuedAt": info.issued_at,
             "tokenExpiresAt": info.expires_at,
             "tokenExpiresInSeconds": info.expires_in_seconds,
+            "message": self._auth_message(info),
             "isTokenExpired": info.is_expired,
             "needsRefresh": info.needs_refresh if self._access_token else True,
             "lastRefreshedAt": self._last_refreshed_at,
@@ -383,19 +435,19 @@ class InzhurClient:
         self,
         *,
         page_size: int = 20,
-        page: int | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /core/api/v1/users/transactions."""
+        """GET /core/api/v1/users/transactions (only `pageSize` is supported upstream)."""
         params: dict[str, Any] = {"pageSize": page_size}
-        if page is not None:
-            params["page"] = page
-        return await self._request_json(
+        data = await self._request_json(
             self.settings.api_base_url,
             "/core/api/v1/users/transactions",
             params=params,
             transport=self._api_transport,
             requires_auth=True,
         )
+        if not isinstance(data, list):
+            raise InzhurClientError("Unexpected transactions response shape (expected a list).")
+        return data
 
     async def get_aggregated_incomes(self) -> dict[str, Any]:
         """GET /core/api/v1/users/incomes/aggregated."""
@@ -439,7 +491,9 @@ class InzhurClient:
                 transport=self._web_transport,
                 requires_auth=False,
             )
-            if ttl > 0 and isinstance(catalog, list):
+            if not isinstance(catalog, list):
+                raise InzhurClientError("Unexpected catalog response shape (expected a list).")
+            if ttl > 0:
                 self._catalog_cache = catalog
                 self._catalog_cached_at = time.monotonic()
             return catalog

@@ -12,9 +12,19 @@ from .formatting import clean_text, minor_to_major
 
 DEFAULT_DIVIDEND_TAX_RATE = 0.14
 DEFAULT_DIVIDEND_PAYOUT_DAY = 10
+MAX_PAYOUT_RANGE_DAYS = 3660  # ~10 years; guards against runaway calendars
 
 _YIELD_RANGE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)\s*%")
 _SINGLE_YIELD_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+
+def index_catalog(catalog: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Index catalog items by integer asset id."""
+    return {
+        item["id"]: item
+        for item in catalog
+        if isinstance(item, dict) and isinstance(item.get("id"), int)
+    }
 
 
 def _round2(value: float) -> float:
@@ -48,10 +58,13 @@ def parse_kyiv_date(value: str | None) -> date | None:
     if not value:
         return None
     text = value.strip()
-    if len(text) == 10 and text[4] == "-" and text[7] == "-":
-        return date.fromisoformat(text)
-    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
-    dt = datetime.fromisoformat(normalized)
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            return date.fromisoformat(text)
+        normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
     if dt.tzinfo is None:
         return dt.date()
     utc_dt = dt.astimezone(timezone.utc)
@@ -381,6 +394,10 @@ def build_upcoming_payouts(
 
     if end_dt < start_dt:
         raise ValueError("to_date must be on or after from_date.")
+    if (end_dt - start_dt).days > MAX_PAYOUT_RANGE_DAYS:
+        raise ValueError(
+            f"Date range must not exceed {MAX_PAYOUT_RANGE_DAYS} days (about 10 years)."
+        )
 
     day_map, tax_map = _infer_dividend_patterns(transactions)
     payouts: list[dict[str, Any]] = []
@@ -495,6 +512,10 @@ def build_portfolio_forecast(
         raise ValueError("target_date must be on or after as_of date.")
 
     days = (target_dt - as_of_dt).days
+    if days > MAX_PAYOUT_RANGE_DAYS:
+        raise ValueError(
+            f"target_date must be within {MAX_PAYOUT_RANGE_DAYS} days (about 10 years) of as_of."
+        )
     catalog_by_id = {
         item["id"]: item
         for item in catalog
@@ -661,9 +682,9 @@ def build_portfolio_forecast(
                     }
                 )
 
-    current_total_uah = _round2(
-        float(normalized_broker.get("totalBalanceUAH") or (current_assets_uah + cash_balance_uah))
-    )
+    # Use the same basis as the projection (positions + cash) so gains are consistent
+    # even if the broker total includes holdings missing from the positions list.
+    current_total_uah = _round2(current_assets_uah + cash_balance_uah)
     total_low = _round2(assets_low + cash_balance_uah + payouts_cash_net)
     total_high = _round2(assets_high + cash_balance_uah + payouts_cash_net)
     total_mid = _round2((total_low + total_high) / 2.0)
@@ -673,6 +694,7 @@ def build_portfolio_forecast(
         "targetDate": target_dt.isoformat(),
         "daysHorizon": days,
         "currentTotalUAH": current_total_uah,
+        "brokerTotalBalanceUAH": normalized_broker.get("totalBalanceUAH"),
         "projectedAssetsValueUAH": {
             "low": _round2(assets_low),
             "mid": _round2((assets_low + assets_high) / 2.0),

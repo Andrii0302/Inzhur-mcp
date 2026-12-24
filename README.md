@@ -42,6 +42,7 @@ Optional environment variables:
 - `INZHUR_WEB_BASE_URL` (default: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (default: `15.0`)
 - `INZHUR_TOKEN_LEEWAY_SECONDS` (default: `60` — refresh proactively this many seconds before `exp`)
+- `INZHUR_CATALOG_CACHE_TTL_SECONDS` (default: `120` — how long the public asset catalog is cached and shared across tools; `0` disables the cache)
 - `INZHUR_PERSIST_TOKENS` (default: `true` when `.env` exists — save refreshed tokens back to `.env`)
 - `INZHUR_ENV_FILE` (optional explicit path to `.env`)
 
@@ -54,10 +55,23 @@ Optional environment variables:
 | `get_profile_status` | `GET /cms/api/users/me` | Yes | Non-sensitive account status and onboarding flags |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Yes | Broker account balances and breakdown (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Yes | Owned funds & bonds, enriched with catalog metadata |
-| `get_transactions` | `GET /core/api/v1/users/transactions` | Yes | Paginated transaction history (`page_size`, optional `page`) |
+| `get_transactions` | `GET /core/api/v1/users/transactions` | Yes | Transactions with client-side paging (`page`, `page_size`; upstream only supports `pageSize`), filters (`asset_id`, `tx_type`, `date_from`, `date_to`) and totals (deposited, purchased, gross/net dividends, tax) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Yes | Income totals for last month, quarter, year, and all time |
-| `list_assets` | `GET /dashboard/_api/assets` | No | Filterable catalog of Inzhur funds and OVDP bonds |
+| `get_portfolio_summary` | Core + catalog | Yes | Totals, unrealized P&L (UAH/USD/%), realized income, allocation by asset class, weighted bond yield |
+| `get_upcoming_payouts` | Core + catalog | Yes | Chronological calendar of bond coupons/redemptions and expected fund dividends (`from_date`, `to_date`) |
+| `forecast_portfolio` | Core + catalog | Yes | Projected value and cumulative payouts to `target_date`, with tax treatment and distribution mode |
+| `list_assets` | `GET /dashboard/_api/assets` | No | Catalog of funds and OVDP bonds with `sort_by` (yield/maturity/price), `min_yield`, `max_maturity_date`, `only_available`, `compact`, `limit` |
+| `simulate_investment` | `GET /dashboard/_api/assets` | No | Read-only what-if: units buyable for `amount_uah`, leftover cash, expected payouts/yield |
 | `get_asset_details` | `GET /dashboard/_api/assets` | No | Full asset details by `asset_id`, `isin`, or `slug` |
+
+## Prompts & Resources
+
+| Name | Kind | Description |
+| --- | --- | --- |
+| `portfolio_checkup` | Prompt | Full checkup: performance, allocation, risks, upcoming 90-day cash flow |
+| `bond_ladder_review` | Prompt | OVDP maturity-ladder review with gap-filling candidates (`horizon_months`, default 24) |
+| `reinvestment_plan` | Prompt | Reinvestment alternatives sized with `simulate_investment` (optional `amount_uah`) |
+| `inzhur://portfolio/snapshot` | Resource | Current portfolio summary as JSON, attachable as context |
 
 ## Adding to an MCP Client (Harness)
 

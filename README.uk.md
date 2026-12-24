@@ -42,6 +42,7 @@ INZHUR_REFRESH_TOKEN=...
 - `INZHUR_WEB_BASE_URL` (за замовчуванням: `https://www.inzhur.reit`)
 - `INZHUR_TIMEOUT_SECONDS` (за замовчуванням: `15.0`)
 - `INZHUR_TOKEN_LEEWAY_SECONDS` (за замовчуванням: `60` — завчасне оновлення за стільки секунд до `exp`)
+- `INZHUR_CATALOG_CACHE_TTL_SECONDS` (за замовчуванням: `120` — як довго публічний каталог активів кешується та спільно використовується інструментами; `0` вимикає кеш)
 - `INZHUR_PERSIST_TOKENS` (за замовчуванням: `true`, якщо існує `.env` — зберігати оновлені токени у `.env`)
 - `INZHUR_ENV_FILE` (опційний явний шлях до `.env`)
 
@@ -54,10 +55,23 @@ INZHUR_REFRESH_TOKEN=...
 | `get_profile_status` | `GET /cms/api/users/me` | Так | Неконфіденційний статус акаунта та прапорці онбордингу |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Так | Баланси брокерського рахунку та деталізація (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Так | Придбані фонди й облігації, збагачені метаданими каталогу |
-| `get_transactions` | `GET /core/api/v1/users/transactions` | Так | Історія транзакцій із пагінацією (`page_size`, опційно `page`) |
+| `get_transactions` | `GET /core/api/v1/users/transactions` | Так | Транзакції з клієнтською пагінацією (`page`, `page_size`; API підтримує лише `pageSize`), фільтрами (`asset_id`, `tx_type`, `date_from`, `date_to`) та підсумками (внески, покупки, дивіденди брутто/нетто, податок) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Так | Сумарний дохід за останній місяць, квартал, рік та за весь час |
-| `list_assets` | `GET /dashboard/_api/assets` | Ні | Фільтрований каталог фондів Inzhur та ОВДП |
+| `get_portfolio_summary` | Core + каталог | Так | Підсумки портфеля, нереалізований P&L (UAH/USD/%), реалізований дохід, розподіл за класами активів, зважена дохідність облігацій |
+| `get_upcoming_payouts` | Core + каталог | Так | Хронологічний календар купонів/погашень облігацій та очікуваних дивідендів (`from_date`, `to_date`) |
+| `forecast_portfolio` | Core + каталог | Так | Прогноз вартості портфеля та сукупних виплат до `target_date` з урахуванням податків і режиму виплат |
+| `list_assets` | `GET /dashboard/_api/assets` | Ні | Каталог фондів та ОВДП із `sort_by` (yield/maturity/price), `min_yield`, `max_maturity_date`, `only_available`, `compact`, `limit` |
+| `simulate_investment` | `GET /dashboard/_api/assets` | Ні | Лише читання: скільки одиниць можна купити на `amount_uah`, залишок і очікувані виплати/дохідність |
 | `get_asset_details` | `GET /dashboard/_api/assets` | Ні | Детальна інформація про актив за `asset_id`, `isin` або `slug` |
+
+## Промпти та ресурси
+
+| Назва | Тип | Опис |
+| --- | --- | --- |
+| `portfolio_checkup` | Промпт | Повний чекап: дохідність, розподіл, ризики, виплати на 90 днів |
+| `bond_ladder_review` | Промпт | Огляд «драбини» погашень ОВДП та кандидати для заповнення прогалин (`horizon_months`, за замовчуванням 24) |
+| `reinvestment_plan` | Промпт | Варіанти реінвестування, пораховані через `simulate_investment` (опційно `amount_uah`) |
+| `inzhur://portfolio/snapshot` | Ресурс | Поточний підсумок портфеля у JSON для додавання в контекст |
 
 ## Підключення до MCP-клієнта (Harness)
 

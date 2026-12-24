@@ -382,6 +382,7 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "get_upcoming_payouts",
                 "forecast_portfolio",
                 "list_assets",
+                "simulate_investment",
                 "get_asset_details",
             },
         )
@@ -392,6 +393,7 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
 
         profile = (await server.call_tool("get_profile_status")).structured_content
         self.assertEqual(profile["firstName"], "Andrii")
+        self.assertIn("expiry is unknown", profile["authMessage"])  # "test-jwt" is not a JWT
 
         broker = (await server.call_tool("get_broker_account")).structured_content
         self.assertEqual(broker["totalBalanceUAH"], 156442.11)
@@ -400,12 +402,13 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assets["assets"][0]["title"], "Inzhur REIT")
 
         txs = (
-            await server.call_tool("get_transactions", {"page_size": 5, "page": 2})
+            await server.call_tool("get_transactions", {"page_size": 5})
         ).structured_content
         self.assertEqual(txs["count"], 2)
         self.assertEqual(txs["pageSize"], 5)
-        self.assertEqual(txs["page"], 2)
+        self.assertEqual(txs["page"], 1)
         self.assertEqual(txs["transactions"][0]["amountUAH"], 69.67)
+        self.assertEqual(txs["summary"]["totalDepositedUAH"], 22000.0)
 
         incomes = (await server.call_tool("get_aggregated_incomes")).structured_content
         self.assertEqual(incomes["lastMonth"]["UAH"], 95.54)
@@ -876,7 +879,7 @@ class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
 
         summary = (await server.call_tool("get_portfolio_summary")).structured_content
         self.assertEqual(summary["positionCount"], 3)
-        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3464.03)
+        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3457.01)
         self.assertEqual(summary["expectedMonthlyDividends"]["UAH"], 96.91)
         self.assertEqual(summary["weightedBondSellYieldPct"], 15.1)
         self.assertIn("fund", summary["allocationByType"])
@@ -922,6 +925,262 @@ class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(
             forecast_post_mat["projectedPayoutsReceivedUAH"]["netUAH"], 1048.95
         )
+
+
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_assets_filters_sort_and_compact(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+
+        res = (
+            await server.call_tool(
+                "list_assets",
+                {"active_only": False, "sort_by": "maturity", "compact": True},
+            )
+        ).structured_content
+        self.assertEqual(res["count"], 3)
+        # Soonest maturity first; asset without maturity last
+        self.assertEqual([a["id"] for a in res["assets"]], [7, 44, 21])
+        self.assertNotIn("slug", res["assets"][0])
+        self.assertEqual(res["assets"][1]["buyUAH"], 988.07)
+
+        avail = (
+            await server.call_tool(
+                "list_assets", {"active_only": False, "only_available": True, "asset_type": "bond"}
+            )
+        ).structured_content
+        self.assertEqual([a["id"] for a in avail["assets"]], [44])
+
+        high_yield = (
+            await server.call_tool("list_assets", {"min_yield": 15.0, "asset_type": "bond"})
+        ).structured_content
+        self.assertEqual(high_yield["count"], 0)
+
+        by_maturity = (
+            await server.call_tool(
+                "list_assets", {"asset_type": "bond", "max_maturity_date": "2027-12-31"}
+            )
+        ).structured_content
+        self.assertEqual(by_maturity["count"], 1)
+
+        limited = (
+            await server.call_tool("list_assets", {"sort_by": "price", "limit": 1})
+        ).structured_content
+        self.assertEqual((limited["count"], limited["returned"]), (2, 1))
+
+        with self.assertRaises(Exception):
+            await server.call_tool("list_assets", {"max_maturity_date": "bad"})
+
+    async def test_simulate_investment(self) -> None:
+        from datetime import date
+        from inzhur_mcp.discovery import simulate_investment
+
+        sim = simulate_investment(
+            SAMPLE_CATALOG, amount_uah=5000, isin="UA4000207518", as_of=date(2026, 1, 1)
+        )
+        self.assertEqual(sim["units"], 5)
+        self.assertEqual(sim["spentUAH"], 4940.35)
+        self.assertEqual(sim["leftoverUAH"], 59.65)
+        self.assertEqual(sim["totalPayoutsUAH"], 5000.0)
+        self.assertEqual(len(sim["payouts"]), 1)
+        self.assertEqual(sim["expectedGainUAH"], 59.65)
+
+        capped = simulate_investment(SAMPLE_CATALOG, amount_uah=10_000_000, asset_id=44)
+        self.assertEqual(capped["units"], 500)
+        self.assertTrue(capped["cappedByAvailableQuantity"])
+
+        with self.assertRaises(ValueError):  # no buy price published
+            simulate_investment(SAMPLE_CATALOG, amount_uah=100, asset_id=7)
+
+        tiny = simulate_investment(SAMPLE_CATALOG, amount_uah=100, asset_id=44)
+        self.assertEqual(tiny["units"], 0)
+
+        with self.assertRaises(ValueError):
+            simulate_investment(SAMPLE_CATALOG, amount_uah=100)
+
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+        out = (
+            await server.call_tool("simulate_investment", {"amount_uah": 2000, "asset_id": 44})
+        ).structured_content
+        self.assertEqual(out["units"], 2)
+
+
+class TransactionTests(unittest.IsolatedAsyncioTestCase):
+    def _server(self) -> tuple[Any, list[httpx.Request]]:
+        history = []
+        for i in range(30):
+            history.append(
+                {
+                    "id": 1000 - i,
+                    "amount": 100000,
+                    "type": "Deposit" if i % 3 else "Purchase",
+                    "distributionType": None,
+                    "externalCreatedAt": f"2026-12-{30 - i:02d}T12:00:00.000Z",
+                    "asset": {"id": 21 if i % 2 else 44, "type": "fund"},
+                    "contract": None,
+                    "bankAccount": None,
+                }
+            )
+        history.append(
+            {
+                "id": 1,
+                "amount": 9569,
+                "type": "Dividend crediting",
+                "externalCreatedAt": "2026-11-09T22:27:00.000Z",
+                "asset": {"id": 21, "type": "fund"},
+            }
+        )
+        history.append(
+            {
+                "id": 2,
+                "amount": 1339,
+                "type": "Dividend tax",
+                "externalCreatedAt": "2026-11-09T22:27:01.000Z",
+                "asset": {"id": 21, "type": "fund"},
+            }
+        )
+        recorded: list[httpx.Request] = []
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request)
+            size = int(request.url.params["pageSize"])
+            return httpx.Response(200, json=history[:size])
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="t"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        return create_server(lambda: client), recorded
+
+    async def test_client_side_pagination_never_sends_page(self) -> None:
+        server, recorded = self._server()
+        p1 = (await server.call_tool("get_transactions", {"page_size": 10})).structured_content
+        p2 = (
+            await server.call_tool("get_transactions", {"page_size": 10, "page": 2})
+        ).structured_content
+        ids1 = {t["id"] for t in p1["transactions"]}
+        ids2 = {t["id"] for t in p2["transactions"]}
+        self.assertEqual(len(ids2), 10)
+        self.assertFalse(ids1 & ids2)
+        self.assertTrue(all("page" not in r.url.params for r in recorded))
+        self.assertEqual(recorded[1].url.params["pageSize"], "20")
+
+    async def test_filters_and_summary(self) -> None:
+        server, _ = self._server()
+        res = (
+            await server.call_tool(
+                "get_transactions",
+                {"tx_type": "deposit", "asset_id": 21, "date_from": "2026-12-20", "page_size": 100},
+            )
+        ).structured_content
+        self.assertTrue(res["totalMatches"] > 0)
+        for t in res["transactions"]:
+            self.assertEqual(t["type"], "Deposit")
+            self.assertEqual(t["asset"]["id"], 21)
+            self.assertGreaterEqual(t["externalCreatedAt"][:10], "2026-12-19")
+        self.assertEqual(res["summary"]["totalDepositedUAH"], res["totalMatches"] * 1000.0)
+
+        divs = (
+            await server.call_tool(
+                "get_transactions", {"date_to": "2026-11-30", "page_size": 100}
+            )
+        ).structured_content
+        self.assertEqual(divs["summary"]["grossDividendsUAH"], 95.69)
+        self.assertEqual(divs["summary"]["dividendTaxUAH"], 13.39)
+        self.assertEqual(divs["summary"]["netDividendsUAH"], 82.3)
+        self.assertFalse(divs["scan"]["mayHaveOlder"])
+
+        with self.assertRaises(Exception):
+            await server.call_tool("get_transactions", {"date_from": "nope"})
+
+
+class AuthMessageTests(unittest.TestCase):
+    def test_expiry_messages(self) -> None:
+        now = int(time.time())
+        soon = _make_jwt({"exp": now + 3 * 3600 + 600})
+        client = InzhurClient(InzhurSettings(token=soon))
+        msg = client.get_auth_status()["message"]
+        self.assertIn("expires in 3h", msg)
+        self.assertIn("cannot be renewed", msg)
+
+        client = InzhurClient(InzhurSettings(token=soon, refresh_token="r"))
+        self.assertIn("auto-refresh is enabled", client.get_auth_status()["message"])
+
+        expired = _make_jwt({"exp": now - 100})
+        client = InzhurClient(InzhurSettings(token=expired))
+        self.assertIn("EXPIRED", client.get_auth_status()["message"])
+
+
+class PromptsAndResourcesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prompts_and_snapshot_resource(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+
+        prompts = {p.name for p in await server.list_prompts()}
+        self.assertEqual(
+            prompts, {"portfolio_checkup", "bond_ladder_review", "reinvestment_plan"}
+        )
+        rendered = await server.render_prompt("bond_ladder_review", {"horizon_months": "12"})
+        text = rendered.messages[0].content.text
+        self.assertIn("12 months", text)
+        self.assertIn("simulate_investment", text)
+
+        resources = await server.list_resources()
+        self.assertIn("inzhur://portfolio/snapshot", {str(r.uri) for r in resources})
+        result = await server.read_resource("inzhur://portfolio/snapshot")
+        snapshot = json.loads(result.contents[0].content)
+        self.assertEqual(snapshot["positionCount"], 2)
+        self.assertIn("totals", snapshot)
+
+
+class RobustnessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_payout_range_cap_and_bad_dates(self) -> None:
+        from inzhur_mcp.analytics import build_upcoming_payouts, parse_kyiv_date
+
+        self.assertIsNone(parse_kyiv_date("not-a-date"))
+        with self.assertRaises(ValueError):
+            build_upcoming_payouts({"assets": []}, [], from_date="2026-01-01", to_date="9999-01-01")
+
+    async def test_unexpected_response_shapes_raise(self) -> None:
+        def web(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"error": "boom"})
+
+        client = InzhurClient(
+            InzhurSettings(token="t"), web_transport=httpx.MockTransport(web)
+        )
+        with self.assertRaises(InzhurClientError):
+            await client.get_catalog_assets()
+
+    async def test_has_next_page_when_window_exhausted(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+        # Mock returns 2 rows regardless of pageSize=2 -> window exhausted, older may exist
+        res = (await server.call_tool("get_transactions", {"page_size": 2})).structured_content
+        self.assertTrue(res["hasNextPage"])
+        res = (await server.call_tool("get_transactions", {"page_size": 50})).structured_content
+        self.assertFalse(res["hasNextPage"])
+
+    def test_adopts_newer_tokens_from_env_file(self) -> None:
+        now = int(time.time())
+        old = _make_jwt({"exp": now + 100})
+        new = _make_jwt({"exp": now + 3600})
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text(f"INZHUR_TOKEN={new}\nINZHUR_REFRESH_TOKEN=rotated\n", encoding="utf-8")
+            client = InzhurClient(
+                InzhurSettings(token=old, refresh_token="stale", env_file=env)
+            )
+            self.assertEqual(client._access_token, new)
+            self.assertEqual(client._refresh_token, "rotated")
+
+            # An older .env token must not override a fresher configured one
+            env.write_text(f"INZHUR_TOKEN={old}\nINZHUR_REFRESH_TOKEN=x\n", encoding="utf-8")
+            client = InzhurClient(
+                InzhurSettings(token=new, refresh_token="mine", env_file=env)
+            )
+            self.assertEqual(client._access_token, new)
+            self.assertEqual(client._refresh_token, "mine")
 
 
 if __name__ == "__main__":
