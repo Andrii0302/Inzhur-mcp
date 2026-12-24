@@ -64,6 +64,15 @@ Optional environment variables:
 | `simulate_investment` | `GET /dashboard/_api/assets` | No | Read-only what-if: units buyable for `amount_uah`, leftover cash, expected payouts/yield |
 | `get_asset_details` | `GET /dashboard/_api/assets` | No | Full asset details by `asset_id`, `isin`, or `slug` |
 
+## Prompts & Resources
+
+| Name | Kind | Description |
+| --- | --- | --- |
+| `portfolio_checkup` | Prompt | Full checkup: performance, allocation, risks, upcoming 90-day cash flow |
+| `bond_ladder_review` | Prompt | OVDP maturity-ladder review with gap-filling candidates (`horizon_months`, default 24) |
+| `reinvestment_plan` | Prompt | Reinvestment alternatives sized with `simulate_investment` (optional `amount_uah`) |
+| `inzhur://portfolio/snapshot` | Resource | Current portfolio summary as JSON, attachable as context |
+
 ## Adding to an MCP Client (Harness)
 
 The server communicates over **stdio**. First, install dependencies in the project root:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -203,9 +204,7 @@ def create_server(
         data = await client.get_aggregated_incomes()
         return normalize_aggregated_incomes(data)
 
-    @mcp.tool()
-    async def get_portfolio_summary() -> dict[str, Any]:
-        """Return combined portfolio totals, unrealized P&L, realized income, allocation, and weighted bond yield."""
+    async def _load_portfolio_summary() -> dict[str, Any]:
         client = get_client()
         raw_broker, raw_assets, catalog, raw_incomes = await asyncio.gather(
             client.get_broker_account(),
@@ -223,6 +222,70 @@ def create_server(
             normalize_user_assets(raw_assets, catalog_by_id=catalog_by_id),
             catalog,
             normalize_aggregated_incomes(raw_incomes),
+        )
+
+    @mcp.tool()
+    async def get_portfolio_summary() -> dict[str, Any]:
+        """Return combined portfolio totals, unrealized P&L, realized income, allocation, and weighted bond yield."""
+        return await _load_portfolio_summary()
+
+    @mcp.resource(
+        "inzhur://portfolio/snapshot",
+        name="portfolio_snapshot",
+        description="Current Inzhur portfolio snapshot (totals, P&L, allocation, positions) as JSON.",
+        mime_type="application/json",
+    )
+    async def portfolio_snapshot() -> str:
+        return json.dumps(await _load_portfolio_summary(), ensure_ascii=False, indent=2)
+
+    @mcp.prompt(
+        name="portfolio_checkup",
+        description="Full checkup of the Inzhur portfolio: performance, allocation, risks, upcoming cash flow.",
+    )
+    def portfolio_checkup() -> str:
+        return (
+            "Run a checkup of my Inzhur portfolio. Use get_portfolio_summary for totals, "
+            "unrealized P&L and allocation, get_upcoming_payouts for the next 90 days, and "
+            "get_transactions (with summary) for recent deposits, purchases, dividends and taxes. "
+            "Report: 1) total value, invested amount and unrealized P&L in UAH/USD/%; "
+            "2) allocation by asset class and UAH vs USD-linked exposure; 3) realized income; "
+            "4) payouts expected in the next 90 days; 5) concentration or currency risks and "
+            "idle cash. Quote figures from the tools only, state assumptions, and do not give "
+            "buy/sell orders as certainties."
+        )
+
+    @mcp.prompt(
+        name="bond_ladder_review",
+        description="Review OVDP bond holdings as a maturity ladder and suggest gaps to fill.",
+    )
+    def bond_ladder_review(horizon_months: int = 24) -> str:
+        return (
+            f"Review my OVDP bond holdings as a maturity ladder over the next {horizon_months} months. "
+            "Use get_user_assets and get_upcoming_payouts to map each bond's maturity, coupons and "
+            "principal by month, highlight months with no cash flow or heavy concentration, then use "
+            "list_assets(asset_type='bond', only_available=True, compact=True, sort_by='maturity') "
+            "to find available issues that fill the gaps. For candidates, use simulate_investment "
+            "with my available cash. Present a month-by-month table and a short ranked shortlist."
+        )
+
+    @mcp.prompt(
+        name="reinvestment_plan",
+        description="Plan how to reinvest idle cash and upcoming payouts.",
+    )
+    def reinvestment_plan(amount_uah: float | None = None) -> str:
+        budget = (
+            f"{amount_uah:,.2f} UAH"
+            if amount_uah is not None
+            else "my available broker cash (see get_broker_account)"
+        )
+        return (
+            f"Propose a plan to reinvest {budget}. Check get_portfolio_summary for current "
+            "allocation and each position's distributionPreferenceMode, get_upcoming_payouts for "
+            "cash arriving soon, and list_assets(only_available=True, compact=True, sort_by='yield') "
+            "for options. Use simulate_investment to size 2-3 alternatives (units, leftover cash, "
+            "expected payouts, tax treatment: OVDP 0% vs ~14% on fund dividends). Compare them "
+            "against my current allocation and explain trade-offs. This is analysis only; "
+            "nothing can be purchased through this server."
         )
 
     @mcp.tool()

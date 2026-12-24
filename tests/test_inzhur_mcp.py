@@ -1112,5 +1112,27 @@ class AuthMessageTests(unittest.TestCase):
         self.assertIn("EXPIRED", client.get_auth_status()["message"])
 
 
+class PromptsAndResourcesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prompts_and_snapshot_resource(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+
+        prompts = {p.name for p in await server.list_prompts()}
+        self.assertEqual(
+            prompts, {"portfolio_checkup", "bond_ladder_review", "reinvestment_plan"}
+        )
+        rendered = await server.render_prompt("bond_ladder_review", {"horizon_months": "12"})
+        text = rendered.messages[0].content.text
+        self.assertIn("12 months", text)
+        self.assertIn("simulate_investment", text)
+
+        resources = await server.list_resources()
+        self.assertIn("inzhur://portfolio/snapshot", {str(r.uri) for r in resources})
+        result = await server.read_resource("inzhur://portfolio/snapshot")
+        snapshot = json.loads(result.contents[0].content)
+        self.assertEqual(snapshot["positionCount"], 2)
+        self.assertIn("totals", snapshot)
+
+
 if __name__ == "__main__":
     unittest.main()
