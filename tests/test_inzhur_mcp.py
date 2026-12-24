@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import os
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
+from inzhur_mcp.auth import inspect_jwt
 from inzhur_mcp.client import InzhurAuthError, InzhurClient, InzhurClientError
-from inzhur_mcp.config import InzhurSettings
+from inzhur_mcp.config import InzhurSettings, load_settings
 from inzhur_mcp.formatting import (
     minor_to_major,
     normalize_aggregated_incomes,
@@ -363,6 +371,8 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tool_names,
             {
+                "get_auth_status",
+                "refresh_auth",
                 "get_profile_status",
                 "get_broker_account",
                 "get_user_assets",
@@ -372,6 +382,10 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "get_asset_details",
             },
         )
+
+        auth_status = (await server.call_tool("get_auth_status")).structured_content
+        self.assertTrue(auth_status["hasAccessToken"])
+        self.assertFalse(auth_status["hasRefreshToken"])
 
         profile = (await server.call_tool("get_profile_status")).structured_content
         self.assertEqual(profile["firstName"], "Andrii")
@@ -437,6 +451,261 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(InzhurClientError):
             await server_err_client.get_aggregated_incomes()
+
+
+def _make_jwt(payload: dict[str, Any]) -> str:
+    def _b64(data: dict[str, Any]) -> str:
+        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    header = _b64({"alg": "RS256", "typ": "JWT"})
+    body = _b64(payload)
+    return f"{header}.{body}.sig"
+
+
+class AuthLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def test_inspect_jwt_variants(self) -> None:
+        now = 1_800_000_000.0
+        opaque = inspect_jwt("test-jwt", now=now)
+        self.assertFalse(opaque.is_jwt)
+        self.assertFalse(opaque.needs_refresh)
+
+        missing = inspect_jwt(None, now=now)
+        self.assertFalse(missing.is_jwt)
+        self.assertTrue(missing.needs_refresh)
+
+        fresh = inspect_jwt(
+            _make_jwt({"iat": int(now - 60), "exp": int(now + 600)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(fresh.is_jwt)
+        self.assertFalse(fresh.is_expired)
+        self.assertFalse(fresh.needs_refresh)
+        self.assertEqual(fresh.expires_in_seconds, 600)
+
+        expiring_soon = inspect_jwt(
+            _make_jwt({"iat": int(now - 600), "exp": int(now + 30)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(expiring_soon.is_jwt)
+        self.assertFalse(expiring_soon.is_expired)
+        self.assertTrue(expiring_soon.needs_refresh)
+
+        expired = inspect_jwt(
+            _make_jwt({"iat": int(now - 600), "exp": int(now - 10)}),
+            now=now,
+            leeway_seconds=60,
+        )
+        self.assertTrue(expired.is_jwt)
+        self.assertTrue(expired.is_expired)
+        self.assertTrue(expired.needs_refresh)
+
+    def test_load_settings_env_precedence_over_dotenv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                "INZHUR_TOKEN=from-dotenv\nINZHUR_REFRESH_TOKEN=refresh-from-dotenv\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {"INZHUR_TOKEN": "from-harness-env"},
+                clear=True,
+            ):
+                settings = load_settings(env_file=env_path)
+                self.assertEqual(settings.token, "from-harness-env")
+                self.assertEqual(settings.refresh_token, "refresh-from-dotenv")
+                self.assertTrue(settings.persist_tokens)
+
+    async def test_proactive_refresh_and_cookie_rotation(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        recorded: list[httpx.Request] = []
+
+        refresh_attempts = 0
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refresh_attempts
+            recorded.append(request)
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                refresh_attempts += 1
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(request.headers["x-client-platform"], "web")
+                self.assertEqual(request.headers["x-lang"], "uk")
+                expected_cookie = (
+                    "refreshToken=old-refresh"
+                    if refresh_attempts == 1
+                    else "refreshToken=rotated-refresh"
+                )
+                self.assertIn(expected_cookie, request.headers["cookie"])
+                if refresh_attempts == 1:
+                    self.assertIn(f"accessToken={expired_jwt}", request.headers["cookie"])
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                    headers={"Set-Cookie": "refreshToken=rotated-refresh; Path=/; HttpOnly"},
+                )
+            if request.url.path == "/core/api/v1/users/broker-account":
+                self.assertEqual(request.headers["authorization"], f"Bearer {fresh_jwt}")
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            return httpx.Response(404, json={"error": "not found"})
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=expired_jwt, refresh_token="old-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        broker = await client.get_broker_account()
+        self.assertEqual(broker["totalBalanceUAH"], 15644211)
+        self.assertEqual(
+            [r.url.path for r in recorded],
+            ["/auth/api/v1/auth/refresh", "/core/api/v1/users/broker-account"],
+        )
+
+        status = client.get_auth_status()
+        self.assertTrue(status["hasAccessToken"])
+        self.assertTrue(status["hasRefreshToken"])
+        self.assertFalse(status["isTokenExpired"])
+        self.assertEqual(status["refreshCount"], 1)
+        self.assertIsNotNone(status["lastRefreshedAt"])
+
+        # Subsequent call reuses fresh_jwt and rotated refresh token without refreshing again
+        await client.get_broker_account()
+        self.assertEqual(len(recorded), 3)
+
+        # Force refresh uses rotated refresh token
+        server = create_server(lambda: client)
+        refreshed = (await server.call_tool("refresh_auth")).structured_content
+        self.assertEqual(refreshed["refreshCount"], 2)
+        self.assertIn("refreshToken=rotated-refresh", recorded[-1].headers["cookie"])
+        self.assertNotIn(fresh_jwt, json.dumps(refreshed))
+
+    async def test_refresh_only_startup_without_access_token(self) -> None:
+        now = time.time()
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        recorded: list[httpx.Request] = []
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request)
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                self.assertNotIn("authorization", request.headers)
+                self.assertEqual(request.headers["cookie"], "refreshToken=only-refresh")
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                )
+            if request.url.path == "/cms/api/users/me":
+                self.assertEqual(request.headers["authorization"], f"Bearer {fresh_jwt}")
+                return httpx.Response(200, json=SAMPLE_ME)
+            return httpx.Response(404)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=None, refresh_token="only-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        me = await client.get_me()
+        self.assertEqual(me["firstName"], "Andrii")
+        self.assertEqual(
+            [r.url.path for r in recorded],
+            ["/auth/api/v1/auth/refresh", "/cms/api/users/me"],
+        )
+
+    async def test_reactive_refresh_on_401_and_concurrent_dedup(self) -> None:
+        now = time.time()
+        initial_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 1800)})
+        refresh_calls = 0
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal refresh_calls
+            if request.url.path == "/auth/api/v1/auth/refresh":
+                refresh_calls += 1
+                return httpx.Response(
+                    200,
+                    json={"mode": "authenticated", "accessToken": fresh_jwt},
+                )
+            if request.headers.get("authorization") != f"Bearer {fresh_jwt}":
+                return httpx.Response(401, json={"error": "revoked"})
+            if request.url.path == "/core/api/v1/users/broker-account":
+                return httpx.Response(200, json=SAMPLE_BROKER)
+            if request.url.path == "/core/api/v1/users/incomes/aggregated":
+                return httpx.Response(200, json=SAMPLE_INCOMES)
+            return httpx.Response(404)
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=initial_jwt, refresh_token="ref-1"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        broker, incomes = await asyncio.gather(
+            client.get_broker_account(),
+            client.get_aggregated_incomes(),
+        )
+        self.assertEqual(broker["totalBalanceUAH"], 15644211)
+        self.assertEqual(incomes["lastMonth"]["UAH"], 9554)
+        self.assertEqual(refresh_calls, 1)
+
+    async def test_refresh_failure_raises_auth_error(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"mode": "unauthenticated", "accessToken": None})
+
+        client = InzhurClient(
+            settings=InzhurSettings(token=expired_jwt, refresh_token="bad-refresh"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        with self.assertRaises(InzhurAuthError):
+            await client.get_me()
+
+    async def test_persists_refreshed_tokens_and_reloads_manual_env_edits(self) -> None:
+        now = time.time()
+        expired_jwt = _make_jwt({"iat": int(now - 600), "exp": int(now - 10)})
+        fresh_jwt = _make_jwt({"iat": int(now), "exp": int(now + 900)})
+        manual_jwt = _make_jwt({"iat": int(now), "exp": int(now + 3600)})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                f"INZHUR_TOKEN={expired_jwt}\nINZHUR_REFRESH_TOKEN=ref-1\n",
+                encoding="utf-8",
+            )
+
+            def api_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/auth/api/v1/auth/refresh":
+                    return httpx.Response(
+                        200,
+                        json={"mode": "authenticated", "accessToken": fresh_jwt},
+                        headers={"Set-Cookie": "refreshToken=ref-2; Path=/"},
+                    )
+                if request.url.path == "/cms/api/users/me":
+                    return httpx.Response(200, json=SAMPLE_ME)
+                return httpx.Response(404)
+
+            client = InzhurClient(
+                settings=InzhurSettings(
+                    token=expired_jwt,
+                    refresh_token="ref-1",
+                    env_file=env_path,
+                    persist_tokens=True,
+                ),
+                api_transport=httpx.MockTransport(api_handler),
+            )
+            await client.get_me()
+            saved = env_path.read_text(encoding="utf-8")
+            self.assertIn(f"INZHUR_TOKEN={fresh_jwt}", saved)
+            self.assertIn("INZHUR_REFRESH_TOKEN=ref-2", saved)
+
+            # Simulate user manually updating .env on disk with a brand-new token
+            time.sleep(0.02)
+            env_path.write_text(
+                f"INZHUR_TOKEN={manual_jwt}\nINZHUR_REFRESH_TOKEN=ref-manual\n",
+                encoding="utf-8",
+            )
+            status = client.get_auth_status()
+            self.assertEqual(status["tokenExpiresInSeconds"] > 2000, True)
 
 
 if __name__ == "__main__":

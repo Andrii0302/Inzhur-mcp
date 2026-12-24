@@ -30,8 +30,30 @@ def create_server(
     client_factory: Callable[[], InzhurClient] | None = None,
 ) -> FastMCP:
     """Create and configure the Inzhur read-only FastMCP server."""
-    get_client = client_factory or InzhurClient
+    shared_client: InzhurClient | None = None
+
+    def get_client() -> InzhurClient:
+        nonlocal shared_client
+        if client_factory is not None:
+            return client_factory()
+        if shared_client is None:
+            shared_client = InzhurClient()
+        return shared_client
+
     mcp = FastMCP("inzhur-readonly", instructions=SERVER_INSTRUCTIONS)
+
+    @mcp.tool()
+    async def get_auth_status() -> dict[str, Any]:
+        """Return non-sensitive token expiration and auto-refresh lifecycle status."""
+        client = get_client()
+        return client.get_auth_status()
+
+    @mcp.tool()
+    async def refresh_auth() -> dict[str, Any]:
+        """Refresh the Inzhur access token using INZHUR_REFRESH_TOKEN and return updated status."""
+        client = get_client()
+        await client.refresh_access_token(force=True)
+        return client.get_auth_status()
 
     @mcp.tool()
     async def get_profile_status() -> dict[str, Any]:
