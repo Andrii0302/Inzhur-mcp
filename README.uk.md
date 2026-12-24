@@ -23,7 +23,7 @@ tests/
 
 ## Налаштування
 
-Створіть файл `.env` у корені проєкту з вашим JWT bearer-токеном Inzhur:
+Скопіюйте `.env_example` у `.env` в корені проєкту та вкажіть ваш JWT bearer-токен Inzhur:
 
 ```env
 INZHUR_TOKEN=eyJ...
