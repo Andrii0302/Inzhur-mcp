@@ -661,9 +661,9 @@ def build_portfolio_forecast(
                     }
                 )
 
-    current_total_uah = _round2(
-        float(normalized_broker.get("totalBalanceUAH") or (current_assets_uah + cash_balance_uah))
-    )
+    # Use the same basis as the projection (positions + cash) so gains are consistent
+    # even if the broker total includes holdings missing from the positions list.
+    current_total_uah = _round2(current_assets_uah + cash_balance_uah)
     total_low = _round2(assets_low + cash_balance_uah + payouts_cash_net)
     total_high = _round2(assets_high + cash_balance_uah + payouts_cash_net)
     total_mid = _round2((total_low + total_high) / 2.0)
@@ -673,6 +673,7 @@ def build_portfolio_forecast(
         "targetDate": target_dt.isoformat(),
         "daysHorizon": days,
         "currentTotalUAH": current_total_uah,
+        "brokerTotalBalanceUAH": normalized_broker.get("totalBalanceUAH"),
         "projectedAssetsValueUAH": {
             "low": _round2(assets_low),
             "mid": _round2((assets_low + assets_high) / 2.0),

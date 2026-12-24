@@ -56,6 +56,9 @@ INZHUR_REFRESH_TOKEN=...
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Так | Придбані фонди й облігації, збагачені метаданими каталогу |
 | `get_transactions` | `GET /core/api/v1/users/transactions` | Так | Історія транзакцій із пагінацією (`page_size`, опційно `page`) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Так | Сумарний дохід за останній місяць, квартал, рік та за весь час |
+| `get_portfolio_summary` | Core + каталог | Так | Підсумки портфеля, нереалізований P&L (UAH/USD/%), реалізований дохід, розподіл за класами активів, зважена дохідність облігацій |
+| `get_upcoming_payouts` | Core + каталог | Так | Хронологічний календар купонів/погашень облігацій та очікуваних дивідендів (`from_date`, `to_date`) |
+| `forecast_portfolio` | Core + каталог | Так | Прогноз вартості портфеля та сукупних виплат до `target_date` з урахуванням податків і режиму виплат |
 | `list_assets` | `GET /dashboard/_api/assets` | Ні | Фільтрований каталог фондів Inzhur та ОВДП |
 | `get_asset_details` | `GET /dashboard/_api/assets` | Ні | Детальна інформація про актив за `asset_id`, `isin` або `slug` |
 

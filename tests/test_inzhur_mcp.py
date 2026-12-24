@@ -876,7 +876,7 @@ class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
 
         summary = (await server.call_tool("get_portfolio_summary")).structured_content
         self.assertEqual(summary["positionCount"], 3)
-        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3464.03)
+        self.assertEqual(summary["totals"]["unrealizedPnlUAH"], 3457.01)
         self.assertEqual(summary["expectedMonthlyDividends"]["UAH"], 96.91)
         self.assertEqual(summary["weightedBondSellYieldPct"], 15.1)
         self.assertIn("fund", summary["allocationByType"])

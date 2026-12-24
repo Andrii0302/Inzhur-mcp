@@ -56,6 +56,9 @@ Optional environment variables:
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Yes | Owned funds & bonds, enriched with catalog metadata |
 | `get_transactions` | `GET /core/api/v1/users/transactions` | Yes | Paginated transaction history (`page_size`, optional `page`) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Yes | Income totals for last month, quarter, year, and all time |
+| `get_portfolio_summary` | Core + catalog | Yes | Totals, unrealized P&L (UAH/USD/%), realized income, allocation by asset class, weighted bond yield |
+| `get_upcoming_payouts` | Core + catalog | Yes | Chronological calendar of bond coupons/redemptions and expected fund dividends (`from_date`, `to_date`) |
+| `forecast_portfolio` | Core + catalog | Yes | Projected value and cumulative payouts to `target_date`, with tax treatment and distribution mode |
 | `list_assets` | `GET /dashboard/_api/assets` | No | Filterable catalog of Inzhur funds and OVDP bonds |
 | `get_asset_details` | `GET /dashboard/_api/assets` | No | Full asset details by `asset_id`, `isin`, or `slug` |
 
