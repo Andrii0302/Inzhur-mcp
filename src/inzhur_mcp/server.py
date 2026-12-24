@@ -15,6 +15,11 @@ from .analytics import (
     build_upcoming_payouts,
 )
 from .client import InzhurClient, InzhurClientError
+from .discovery import (
+    compact_asset,
+    filter_and_sort_catalog,
+    simulate_investment as simulate_investment_calc,
+)
 from .formatting import (
     clean_text,
     normalize_aggregated_incomes,
@@ -221,35 +226,60 @@ def create_server(
         asset_type: Literal["all", "fund", "bond"] = "all",
         active_only: bool = True,
         query: str | None = None,
+        sort_by: Literal["yield", "maturity", "price"] | None = None,
+        min_yield: float | None = None,
+        max_maturity_date: str | None = None,
+        only_available: bool = False,
+        compact: bool = False,
+        limit: int | None = None,
     ) -> dict[str, Any]:
-        """List available Inzhur funds and government bonds (OVDP) from the public dashboard catalog."""
+        """List Inzhur funds and government bonds (OVDP) from the public catalog.
+
+        sort_by: "yield" (highest first), "maturity" (soonest first), "price" (cheapest first).
+        min_yield: minimum annual buy yield in percent (e.g. 15.0).
+        max_maturity_date: YYYY-MM-DD upper bound on bond maturity.
+        only_available: only assets with availableQuantity > 0.
+        compact: return only id, type, title, isin, maturityDate, buyUAH, sellUAH,
+        returnRates, availableQuantity (cheap enough to scan the whole catalog).
+        limit: cap the number of returned assets (count still reports total matches).
+        """
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1 when provided.")
         client = get_client()
         catalog = await client.get_catalog_assets()
-        needle = query.strip().lower() if query else None
+        matches = filter_and_sort_catalog(
+            catalog,
+            asset_type=asset_type,
+            active_only=active_only,
+            query=query,
+            min_yield=min_yield,
+            max_maturity_date=max_maturity_date,
+            only_available=only_available,
+            sort_by=sort_by,
+        )
+        shown = matches[:limit] if limit else matches
+        convert = compact_asset if compact else normalize_asset_summary
+        return {
+            "count": len(matches),
+            "returned": len(shown),
+            "assets": [convert(item) for item in shown],
+        }
 
-        filtered: list[dict[str, Any]] = []
-        for item in catalog:
-            if asset_type != "all" and item.get("type") != asset_type:
-                continue
-            if active_only and item.get("status") != "active":
-                continue
-            if needle:
-                details = item.get("assetDetails") or {}
-                haystack = " ".join(
-                    part
-                    for part in (
-                        clean_text(item.get("title")),
-                        item.get("slug"),
-                        item.get("tag"),
-                        details.get("isin"),
-                    )
-                    if part
-                ).lower()
-                if needle not in haystack:
-                    continue
-            filtered.append(normalize_asset_summary(item))
+    @mcp.tool()
+    async def simulate_investment(
+        amount_uah: float,
+        asset_id: int | None = None,
+        isin: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only what-if: units buyable for amount_uah, leftover cash, expected payouts/yield.
 
-        return {"count": len(filtered), "assets": filtered}
+        Provide asset_id or isin. Nothing is purchased.
+        """
+        client = get_client()
+        catalog = await client.get_catalog_assets()
+        return simulate_investment_calc(
+            catalog, amount_uah=amount_uah, asset_id=asset_id, isin=isin
+        )
 
     @mcp.tool()
     async def get_asset_details(

@@ -382,6 +382,7 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "get_upcoming_payouts",
                 "forecast_portfolio",
                 "list_assets",
+                "simulate_investment",
                 "get_asset_details",
             },
         )
@@ -922,6 +923,85 @@ class PortfolioAnalyticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(
             forecast_post_mat["projectedPayoutsReceivedUAH"]["netUAH"], 1048.95
         )
+
+
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_assets_filters_sort_and_compact(self) -> None:
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+
+        res = (
+            await server.call_tool(
+                "list_assets",
+                {"active_only": False, "sort_by": "maturity", "compact": True},
+            )
+        ).structured_content
+        self.assertEqual(res["count"], 3)
+        # Soonest maturity first; asset without maturity last
+        self.assertEqual([a["id"] for a in res["assets"]], [7, 44, 21])
+        self.assertNotIn("slug", res["assets"][0])
+        self.assertEqual(res["assets"][1]["buyUAH"], 988.07)
+
+        avail = (
+            await server.call_tool(
+                "list_assets", {"active_only": False, "only_available": True, "asset_type": "bond"}
+            )
+        ).structured_content
+        self.assertEqual([a["id"] for a in avail["assets"]], [44])
+
+        high_yield = (
+            await server.call_tool("list_assets", {"min_yield": 15.0, "asset_type": "bond"})
+        ).structured_content
+        self.assertEqual(high_yield["count"], 0)
+
+        by_maturity = (
+            await server.call_tool(
+                "list_assets", {"asset_type": "bond", "max_maturity_date": "2027-12-31"}
+            )
+        ).structured_content
+        self.assertEqual(by_maturity["count"], 1)
+
+        limited = (
+            await server.call_tool("list_assets", {"sort_by": "price", "limit": 1})
+        ).structured_content
+        self.assertEqual((limited["count"], limited["returned"]), (2, 1))
+
+        with self.assertRaises(Exception):
+            await server.call_tool("list_assets", {"max_maturity_date": "bad"})
+
+    async def test_simulate_investment(self) -> None:
+        from datetime import date
+        from inzhur_mcp.discovery import simulate_investment
+
+        sim = simulate_investment(
+            SAMPLE_CATALOG, amount_uah=5000, isin="UA4000207518", as_of=date(2026, 1, 1)
+        )
+        self.assertEqual(sim["units"], 5)
+        self.assertEqual(sim["spentUAH"], 4940.35)
+        self.assertEqual(sim["leftoverUAH"], 59.65)
+        self.assertEqual(sim["totalPayoutsUAH"], 5000.0)
+        self.assertEqual(len(sim["payouts"]), 1)
+        self.assertEqual(sim["expectedGainUAH"], 59.65)
+
+        capped = simulate_investment(SAMPLE_CATALOG, amount_uah=10_000_000, asset_id=44)
+        self.assertEqual(capped["units"], 500)
+        self.assertTrue(capped["cappedByAvailableQuantity"])
+
+        with self.assertRaises(ValueError):  # no buy price published
+            simulate_investment(SAMPLE_CATALOG, amount_uah=100, asset_id=7)
+
+        tiny = simulate_investment(SAMPLE_CATALOG, amount_uah=100, asset_id=44)
+        self.assertEqual(tiny["units"], 0)
+
+        with self.assertRaises(ValueError):
+            simulate_investment(SAMPLE_CATALOG, amount_uah=100)
+
+        client, _ = _build_mock_client()
+        server = create_server(lambda: client)
+        out = (
+            await server.call_tool("simulate_investment", {"amount_uah": 2000, "asset_id": 44})
+        ).structured_content
+        self.assertEqual(out["units"], 2)
 
 
 if __name__ == "__main__":

@@ -59,7 +59,8 @@ Optional environment variables:
 | `get_portfolio_summary` | Core + catalog | Yes | Totals, unrealized P&L (UAH/USD/%), realized income, allocation by asset class, weighted bond yield |
 | `get_upcoming_payouts` | Core + catalog | Yes | Chronological calendar of bond coupons/redemptions and expected fund dividends (`from_date`, `to_date`) |
 | `forecast_portfolio` | Core + catalog | Yes | Projected value and cumulative payouts to `target_date`, with tax treatment and distribution mode |
-| `list_assets` | `GET /dashboard/_api/assets` | No | Filterable catalog of Inzhur funds and OVDP bonds |
+| `list_assets` | `GET /dashboard/_api/assets` | No | Catalog of funds and OVDP bonds with `sort_by` (yield/maturity/price), `min_yield`, `max_maturity_date`, `only_available`, `compact`, `limit` |
+| `simulate_investment` | `GET /dashboard/_api/assets` | No | Read-only what-if: units buyable for `amount_uah`, leftover cash, expected payouts/yield |
 | `get_asset_details` | `GET /dashboard/_api/assets` | No | Full asset details by `asset_id`, `isin`, or `slug` |
 
 ## Adding to an MCP Client (Harness)

@@ -59,7 +59,8 @@ INZHUR_REFRESH_TOKEN=...
 | `get_portfolio_summary` | Core + каталог | Так | Підсумки портфеля, нереалізований P&L (UAH/USD/%), реалізований дохід, розподіл за класами активів, зважена дохідність облігацій |
 | `get_upcoming_payouts` | Core + каталог | Так | Хронологічний календар купонів/погашень облігацій та очікуваних дивідендів (`from_date`, `to_date`) |
 | `forecast_portfolio` | Core + каталог | Так | Прогноз вартості портфеля та сукупних виплат до `target_date` з урахуванням податків і режиму виплат |
-| `list_assets` | `GET /dashboard/_api/assets` | Ні | Фільтрований каталог фондів Inzhur та ОВДП |
+| `list_assets` | `GET /dashboard/_api/assets` | Ні | Каталог фондів та ОВДП із `sort_by` (yield/maturity/price), `min_yield`, `max_maturity_date`, `only_available`, `compact`, `limit` |
+| `simulate_investment` | `GET /dashboard/_api/assets` | Ні | Лише читання: скільки одиниць можна купити на `amount_uah`, залишок і очікувані виплати/дохідність |
 | `get_asset_details` | `GET /dashboard/_api/assets` | Ні | Детальна інформація про актив за `asset_id`, `isin` або `slug` |
 
 ## Підключення до MCP-клієнта (Harness)
