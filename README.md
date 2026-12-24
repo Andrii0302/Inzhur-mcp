@@ -54,7 +54,7 @@ Optional environment variables:
 | `get_profile_status` | `GET /cms/api/users/me` | Yes | Non-sensitive account status and onboarding flags |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Yes | Broker account balances and breakdown (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Yes | Owned funds & bonds, enriched with catalog metadata |
-| `get_transactions` | `GET /core/api/v1/users/transactions` | Yes | Paginated transaction history (`page_size`, optional `page`) |
+| `get_transactions` | `GET /core/api/v1/users/transactions` | Yes | Transactions with client-side paging (`page`, `page_size`; upstream only supports `pageSize`), filters (`asset_id`, `tx_type`, `date_from`, `date_to`) and totals (deposited, purchased, gross/net dividends, tax) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Yes | Income totals for last month, quarter, year, and all time |
 | `get_portfolio_summary` | Core + catalog | Yes | Totals, unrealized P&L (UAH/USD/%), realized income, allocation by asset class, weighted bond yield |
 | `get_upcoming_payouts` | Core + catalog | Yes | Chronological calendar of bond coupons/redemptions and expected fund dividends (`from_date`, `to_date`) |

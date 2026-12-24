@@ -14,11 +14,17 @@ from .analytics import (
     build_portfolio_summary,
     build_upcoming_payouts,
 )
-from .client import InzhurClient, InzhurClientError
+from .client import InzhurAuthError, InzhurClient, InzhurClientError
 from .discovery import (
     compact_asset,
     filter_and_sort_catalog,
     simulate_investment as simulate_investment_calc,
+)
+from .transactions import (
+    DEFAULT_SCAN_LIMIT,
+    MAX_SCAN_LIMIT,
+    filter_transactions,
+    summarize_transactions,
 )
 from .formatting import (
     clean_text,
@@ -120,25 +126,72 @@ def create_server(
     @mcp.tool()
     async def get_transactions(
         page_size: int = 20,
-        page: int | None = None,
+        page: int = 1,
+        asset_id: int | None = None,
+        tx_type: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        scan_limit: int = DEFAULT_SCAN_LIMIT,
     ) -> dict[str, Any]:
-        """Return recent user transactions (purchases, deposits, distributions) in major UAH/USD units."""
+        """Return user transactions (UAH/USD major units) with optional filters and totals.
+
+        The Inzhur API only supports `pageSize`, so paging and filtering happen client-side
+        over the most recent transactions. Filters: asset_id, tx_type (e.g. "Purchase",
+        "Deposit", "Dividend crediting", "Dividend tax"), date_from/date_to (YYYY-MM-DD,
+        inclusive). `summary` aggregates ALL matches within the scanned window, not just the
+        returned page. With filters, up to scan_limit recent transactions are scanned; check
+        `scan.mayHaveOlder` to know if older history was not covered.
+        """
         if page_size < 1 or page_size > 100:
             raise ValueError("page_size must be between 1 and 100.")
-        if page is not None and page < 1:
-            raise ValueError("page must be >= 1 when provided.")
+        if page < 1:
+            raise ValueError("page must be >= 1.")
+        if scan_limit < 1 or scan_limit > MAX_SCAN_LIMIT:
+            raise ValueError(f"scan_limit must be between 1 and {MAX_SCAN_LIMIT}.")
+
+        filtered = any(v is not None for v in (asset_id, tx_type, date_from, date_to))
+        fetch_size = scan_limit if filtered else min(page * page_size, MAX_SCAN_LIMIT)
+        if not filtered and page * page_size > MAX_SCAN_LIMIT:
+            raise ValueError(f"page * page_size must not exceed {MAX_SCAN_LIMIT}.")
 
         client = get_client()
-        raw_items = await client.get_transactions(page_size=page_size, page=page)
-        transactions = normalize_transactions(raw_items)
-        result: dict[str, Any] = {
-            "count": len(transactions),
+        capped_by_api = False
+        try:
+            raw_items = await client.get_transactions(page_size=fetch_size)
+        except InzhurAuthError:
+            raise
+        except InzhurClientError:
+            if fetch_size <= 100:
+                raise
+            # API may cap pageSize; fall back to the documented-safe maximum.
+            raw_items = await client.get_transactions(page_size=100)
+            capped_by_api = True
+
+        scanned = normalize_transactions(raw_items)
+        matches = filter_transactions(
+            scanned,
+            asset_id=asset_id,
+            tx_type=tx_type,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        start = (page - 1) * page_size
+        page_items = matches[start : start + page_size]
+        requested = 100 if capped_by_api else fetch_size
+        return {
+            "count": len(page_items),
+            "totalMatches": len(matches),
+            "page": page,
             "pageSize": page_size,
-            "transactions": transactions,
+            "hasNextPage": start + page_size < len(matches),
+            "transactions": page_items,
+            "summary": summarize_transactions(matches),
+            "scan": {
+                "scanned": len(scanned),
+                "requested": requested,
+                "mayHaveOlder": len(raw_items) >= requested,
+            },
         }
-        if page is not None:
-            result["page"] = page
-        return result
 
     @mcp.tool()
     async def get_aggregated_incomes() -> dict[str, Any]:

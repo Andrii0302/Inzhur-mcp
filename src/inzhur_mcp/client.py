@@ -383,12 +383,9 @@ class InzhurClient:
         self,
         *,
         page_size: int = 20,
-        page: int | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /core/api/v1/users/transactions."""
+        """GET /core/api/v1/users/transactions (only `pageSize` is supported upstream)."""
         params: dict[str, Any] = {"pageSize": page_size}
-        if page is not None:
-            params["page"] = page
         return await self._request_json(
             self.settings.api_base_url,
             "/core/api/v1/users/transactions",

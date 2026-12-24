@@ -401,12 +401,13 @@ class ServerAndClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assets["assets"][0]["title"], "Inzhur REIT")
 
         txs = (
-            await server.call_tool("get_transactions", {"page_size": 5, "page": 2})
+            await server.call_tool("get_transactions", {"page_size": 5})
         ).structured_content
         self.assertEqual(txs["count"], 2)
         self.assertEqual(txs["pageSize"], 5)
-        self.assertEqual(txs["page"], 2)
+        self.assertEqual(txs["page"], 1)
         self.assertEqual(txs["transactions"][0]["amountUAH"], 69.67)
+        self.assertEqual(txs["summary"]["totalDepositedUAH"], 22000.0)
 
         incomes = (await server.call_tool("get_aggregated_incomes")).structured_content
         self.assertEqual(incomes["lastMonth"]["UAH"], 95.54)
@@ -1002,6 +1003,95 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await server.call_tool("simulate_investment", {"amount_uah": 2000, "asset_id": 44})
         ).structured_content
         self.assertEqual(out["units"], 2)
+
+
+class TransactionTests(unittest.IsolatedAsyncioTestCase):
+    def _server(self) -> tuple[Any, list[httpx.Request]]:
+        history = []
+        for i in range(30):
+            history.append(
+                {
+                    "id": 1000 - i,
+                    "amount": 100000,
+                    "type": "Deposit" if i % 3 else "Purchase",
+                    "distributionType": None,
+                    "externalCreatedAt": f"2026-12-{30 - i:02d}T12:00:00.000Z",
+                    "asset": {"id": 21 if i % 2 else 44, "type": "fund"},
+                    "contract": None,
+                    "bankAccount": None,
+                }
+            )
+        history.append(
+            {
+                "id": 1,
+                "amount": 9569,
+                "type": "Dividend crediting",
+                "externalCreatedAt": "2026-11-09T22:27:00.000Z",
+                "asset": {"id": 21, "type": "fund"},
+            }
+        )
+        history.append(
+            {
+                "id": 2,
+                "amount": 1339,
+                "type": "Dividend tax",
+                "externalCreatedAt": "2026-11-09T22:27:01.000Z",
+                "asset": {"id": 21, "type": "fund"},
+            }
+        )
+        recorded: list[httpx.Request] = []
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            recorded.append(request)
+            size = int(request.url.params["pageSize"])
+            return httpx.Response(200, json=history[:size])
+
+        client = InzhurClient(
+            settings=InzhurSettings(token="t"),
+            api_transport=httpx.MockTransport(api_handler),
+        )
+        return create_server(lambda: client), recorded
+
+    async def test_client_side_pagination_never_sends_page(self) -> None:
+        server, recorded = self._server()
+        p1 = (await server.call_tool("get_transactions", {"page_size": 10})).structured_content
+        p2 = (
+            await server.call_tool("get_transactions", {"page_size": 10, "page": 2})
+        ).structured_content
+        ids1 = {t["id"] for t in p1["transactions"]}
+        ids2 = {t["id"] for t in p2["transactions"]}
+        self.assertEqual(len(ids2), 10)
+        self.assertFalse(ids1 & ids2)
+        self.assertTrue(all("page" not in r.url.params for r in recorded))
+        self.assertEqual(recorded[1].url.params["pageSize"], "20")
+
+    async def test_filters_and_summary(self) -> None:
+        server, _ = self._server()
+        res = (
+            await server.call_tool(
+                "get_transactions",
+                {"tx_type": "deposit", "asset_id": 21, "date_from": "2026-12-20", "page_size": 100},
+            )
+        ).structured_content
+        self.assertTrue(res["totalMatches"] > 0)
+        for t in res["transactions"]:
+            self.assertEqual(t["type"], "Deposit")
+            self.assertEqual(t["asset"]["id"], 21)
+            self.assertGreaterEqual(t["externalCreatedAt"][:10], "2026-12-19")
+        self.assertEqual(res["summary"]["totalDepositedUAH"], res["totalMatches"] * 1000.0)
+
+        divs = (
+            await server.call_tool(
+                "get_transactions", {"date_to": "2026-11-30", "page_size": 100}
+            )
+        ).structured_content
+        self.assertEqual(divs["summary"]["grossDividendsUAH"], 95.69)
+        self.assertEqual(divs["summary"]["dividendTaxUAH"], 13.39)
+        self.assertEqual(divs["summary"]["netDividendsUAH"], 82.3)
+        self.assertFalse(divs["scan"]["mayHaveOlder"])
+
+        with self.assertRaises(Exception):
+            await server.call_tool("get_transactions", {"date_from": "nope"})
 
 
 if __name__ == "__main__":

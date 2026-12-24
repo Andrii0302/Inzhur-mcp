@@ -54,7 +54,7 @@ INZHUR_REFRESH_TOKEN=...
 | `get_profile_status` | `GET /cms/api/users/me` | Так | Неконфіденційний статус акаунта та прапорці онбордингу |
 | `get_broker_account` | `GET /core/api/v1/users/broker-account` | Так | Баланси брокерського рахунку та деталізація (UAH/USD) |
 | `get_user_assets` | `GET /core/api/v1/user-assets` | Так | Придбані фонди й облігації, збагачені метаданими каталогу |
-| `get_transactions` | `GET /core/api/v1/users/transactions` | Так | Історія транзакцій із пагінацією (`page_size`, опційно `page`) |
+| `get_transactions` | `GET /core/api/v1/users/transactions` | Так | Транзакції з клієнтською пагінацією (`page`, `page_size`; API підтримує лише `pageSize`), фільтрами (`asset_id`, `tx_type`, `date_from`, `date_to`) та підсумками (внески, покупки, дивіденди брутто/нетто, податок) |
 | `get_aggregated_incomes` | `GET /core/api/v1/users/incomes/aggregated` | Так | Сумарний дохід за останній місяць, квартал, рік та за весь час |
 | `get_portfolio_summary` | Core + каталог | Так | Підсумки портфеля, нереалізований P&L (UAH/USD/%), реалізований дохід, розподіл за класами активів, зважена дохідність облігацій |
 | `get_upcoming_payouts` | Core + каталог | Так | Хронологічний календар купонів/погашень облігацій та очікуваних дивідендів (`from_date`, `to_date`) |
